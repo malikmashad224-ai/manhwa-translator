@@ -1,0 +1,6 @@
+{
+  "name": "Manhwa Translator",
+  "description": "Mobile screen and webtoon translator with floating overlay ball, auto language detection, dialogue box detection, and ad blocker.",
+  "requestFramePermissions": ["display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
