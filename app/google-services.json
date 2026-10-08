@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "242802458929",
+    "project_id": "manhwa-translator-3224a",
+    "storage_bucket": "manhwa-translator-3224a.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:242802458929:android:62d0277c4da1f422b0f010",
+        "android_client_info": {
+          "package_name": "com.aistudio.manhwatranslator.mhwtrn"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBzVF96kcqzCrOtsBoRyGWkZMs_ef-Qru8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
