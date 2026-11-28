@@ -34,6 +34,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -50,7 +51,6 @@ import com.example.ui.screens.PermissionOnboardingDialog
 import com.example.ui.screens.SearchBrowserScreen
 import com.example.ui.screens.SettingsDialog
 import com.example.ui.theme.MangaBackground
-import com.example.ui.theme.MangaDark
 import com.example.ui.theme.MangaPrimary
 import com.example.ui.theme.MangaSurface
 import com.example.ui.theme.MangaTextSecondary
@@ -59,6 +59,7 @@ import com.example.ui.theme.ManhwaTranslatorTheme
 class MainActivity : ComponentActivity() {
 
     private lateinit var settingsRepository: SettingsRepository
+    private var regrantTrigger by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,29 +71,48 @@ class MainActivity : ComponentActivity() {
 
         if (!OpenCVLoader.initLocal()) {
             android.util.Log.e("OpenCV", "OpenCV initialization failed")
-        } else {
-            android.util.Log.d("OpenCV", "OpenCV initialized successfully")
         }
+
+        checkRegrantIntent(intent)
 
         setContent {
             ManhwaTranslatorTheme {
-                MainApp(settingsRepository = settingsRepository)
+                MainApp(
+                    settingsRepository = settingsRepository,
+                    regrantTrigger = regrantTrigger,
+                    onRegrantHandled = { regrantTrigger = false }
+                )
             }
         }
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        checkRegrantIntent(intent)
+    }
+
+    private fun checkRegrantIntent(intent: Intent?) {
+        if (intent?.action == FloatingOverlayService.ACTION_REGRANT) {
+            regrantTrigger = true
+        }
     }
 }
 
 @Composable
-fun MainApp(settingsRepository: SettingsRepository) {
+fun MainApp(
+    settingsRepository: SettingsRepository,
+    regrantTrigger: Boolean = false,
+    onRegrantHandled: () -> Unit = {}
+) {
     val context = LocalContext.current
     val settings by settingsRepository.settings.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    var isServiceRunning by remember { mutableStateOf(false) }
+    
+    // FIX: Sync actual service state on load
+    var isServiceRunning by remember { mutableStateOf(FloatingOverlayService.instance != null) }
+    
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showPermissionDialog by remember { mutableStateOf(false) }
 
@@ -104,12 +124,10 @@ fun MainApp(settingsRepository: SettingsRepository) {
         }
     }
 
-    // -------- 0) Notification permission launcher (Android 13+) --------
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
-    // -------- 1) Share-screen launcher (result of MediaProjection dialog) --------
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -124,34 +142,32 @@ fun MainApp(settingsRepository: SettingsRepository) {
         }
     }
 
-    // -------- Helper: launch MediaProjection dialog (Android 14+ without app picker) -----
     fun launchMediaProjection() {
-        val projectionManager =
-            context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        val projectionManager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (projectionManager == null) {
             Toast.makeText(context, "MediaProjection not supported on this device", Toast.LENGTH_SHORT).show()
             return
         }
         val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            // Android 14+: skip the "single app / entire screen" chooser
-            projectionManager.createScreenCaptureIntent(
-                MediaProjectionConfig.createConfigForDefaultDisplay()
-            )
+            projectionManager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
         } else {
             projectionManager.createScreenCaptureIntent()
         }
         mediaProjectionLauncher.launch(captureIntent)
     }
 
-    // -------- 2) Overlay permission launcher (AUTO-CHAIN to MediaProjection) --------
+    LaunchedEffect(regrantTrigger) {
+        if (regrantTrigger) {
+            launchMediaProjection()
+            onRegrantHandled()
+        }
+    }
+
     val overlayPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { _ ->
-        // NOTE: Settings.ACTION_MANAGE_OVERLAY_PERMISSION never returns RESULT_OK.
-        // We must RE-CHECK the actual permission state.
         if (hasOverlayPermission()) {
             Toast.makeText(context, "Overlay granted. Now grant screen capture…", Toast.LENGTH_SHORT).show()
-            // 🎯 AUTO-CHAIN: immediately launch MediaProjection
             launchMediaProjection()
         } else {
             Toast.makeText(context, "Overlay permission not granted", Toast.LENGTH_SHORT).show()
@@ -160,9 +176,7 @@ fun MainApp(settingsRepository: SettingsRepository) {
 
     fun startFloatingService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
@@ -171,7 +185,6 @@ fun MainApp(settingsRepository: SettingsRepository) {
             showPermissionDialog = true
             return
         }
-        // Overlay already granted → straight to MediaProjection
         launchMediaProjection()
     }
 
@@ -250,7 +263,7 @@ fun MainApp(settingsRepository: SettingsRepository) {
                         Toast.makeText(context, "Translating Web Page...", Toast.LENGTH_SHORT).show()
                     }
                 )
-                2 -> AccountScreen()
+                2 -> AccountScreen(settingsRepository = settingsRepository)
             }
         }
     }

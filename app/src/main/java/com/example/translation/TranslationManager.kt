@@ -4,12 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import android.util.LruCache
+import com.example.analytics.AnalyticsTracker
 import com.example.data.database.AppDatabase
 import com.example.data.database.TranslationHistory
 import com.example.model.DialogueBox
 import com.example.model.Language
 import com.example.model.UserSettings
-import com.example.analytics.AnalyticsTracker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -25,29 +25,34 @@ class TranslationManager(
 ) {
     companion object {
         private const val TAG = "TranslationManager"
-        private const val DEFAULT_CACHE_SIZE = 200
-        private const val DEFAULT_CONCURRENCY = 3
-
+        private const val DEFAULT_CACHE_SIZE = 500
+        private const val DEFAULT_CONCURRENCY = 8
         private const val PROVIDER_GEMINI = "Gemini"
         private const val PROVIDER_GOOGLE = "Google"
+        private const val BATCH_SIZE = 25
     }
 
-    // ---- Configuration ---------------------------------------------------
     private val cache = LruCache<String, String>(cacheSize)
     private val translationSemaphore = Semaphore(maxConcurrentRequests)
 
-    // =====================================================================
-    //  SERVICE SELECTION
-    // =====================================================================
+    @Volatile
+    private var cachedGeminiService: GeminiTranslationService? = null
+    @Volatile
+    private var lastApiKey: String = ""
+
     private fun getService(settings: UserSettings): TranslationService {
         return if (settings.translationProvider.equals(PROVIDER_GEMINI, ignoreCase = true)) {
-            GeminiTranslationService(settings.customApiKey)
+            val key = settings.customApiKey
+            if (cachedGeminiService == null || key != lastApiKey) {
+                lastApiKey = key
+                cachedGeminiService = GeminiTranslationService(key)
+            }
+            cachedGeminiService!!
         } else {
             googleService
         }
     }
 
-    /** Normalised provider name for cache-keying. Never null. */
     private fun providerTag(settings: UserSettings): String =
         if (settings.translationProvider.equals(PROVIDER_GEMINI, ignoreCase = true)) {
             PROVIDER_GEMINI
@@ -55,9 +60,6 @@ class TranslationManager(
             PROVIDER_GOOGLE
         }
 
-    // =====================================================================
-    //  PUBLIC API — BATCH TEXT TRANSLATION
-    // =====================================================================
     suspend fun translateDialogues(
         dialogues: List<DialogueBox>,
         settings: UserSettings
@@ -69,102 +71,112 @@ class TranslationManager(
         val targetLang = settings.targetLanguage
         val provider = providerTag(settings)
 
-        val result = try {
-            coroutineScope {
-                dialogues.map { dialogue ->
-                    async { translateSingle(dialogue, service, targetLang, provider) }
-                }.awaitAll()
+        val cacheKeys = dialogues.map { d ->
+            val src = if (d.sourceLanguage == Language.AUTO) d.detectedLanguage else d.sourceLanguage
+            buildCacheKey(provider, src.code, targetLang.code, d.originalText.trim())
+        }
+
+        val cachedMap = mutableMapOf<Int, String>()
+        val toTranslateIndices = mutableListOf<Int>()
+
+        dialogues.forEachIndexed { i, d ->
+            val cached = cache.get(cacheKeys[i])
+            if (!cached.isNullOrEmpty()) {
+                cachedMap[i] = cached
+            } else if (d.originalText.isNotBlank()) {
+                toTranslateIndices.add(i)
             }
-        } catch (e: Exception) {
-            AnalyticsTracker.trackFeatureFail("translation", e.message ?: "unknown")
-            throw e
+        }
+
+        val newlyTranslated = mutableMapOf<Int, String>()
+
+        if (toTranslateIndices.isNotEmpty()) {
+            if (service is GeminiTranslationService) {
+                toTranslateIndices.chunked(BATCH_SIZE).forEach { chunk ->
+                    val chunkTexts = chunk.map { dialogues[it].originalText.trim() }
+                    val result = service.translateBatch(chunkTexts, targetLang)
+                    val translations = result.getOrNull()
+
+                    if (translations != null && translations.size == chunk.size) {
+                        chunk.forEachIndexed { k, idx ->
+                            newlyTranslated[idx] = translations[k]
+                        }
+                    } else {
+                        Log.w(TAG, "Batch chunk failed, falling back to parallel individual calls")
+                        coroutineScope {
+                            chunk.map { idx ->
+                                async {
+                                    val d = dialogues[idx]
+                                    val src = if (d.sourceLanguage == Language.AUTO) d.detectedLanguage else d.sourceLanguage
+                                    val r = translationSemaphore.withPermit {
+                                        service.translate(d.originalText, src, targetLang)
+                                    }
+                                    idx to r.getOrNull()
+                                }
+                            }.awaitAll().forEach { (idx, text) ->
+                                if (!text.isNullOrEmpty()) newlyTranslated[idx] = text
+                            }
+                        }
+                    }
+                }
+            } else {
+                coroutineScope {
+                    toTranslateIndices.map { idx ->
+                        async {
+                            val d = dialogues[idx]
+                            val src = if (d.sourceLanguage == Language.AUTO) d.detectedLanguage else d.sourceLanguage
+                            val r = translationSemaphore.withPermit {
+                                service.translate(d.originalText, src, targetLang)
+                            }
+                            idx to r.getOrNull()
+                        }
+                    }.awaitAll().forEach { (idx, text) ->
+                        if (!text.isNullOrEmpty()) {
+                            newlyTranslated[idx] = text
+                        }
+                    }
+                }
+            }
+
+            newlyTranslated.forEach { (idx, text) ->
+                cache.put(cacheKeys[idx], text)
+                if (context != null && text.isNotEmpty() && text != dialogues[idx].originalText) {
+                    val d = dialogues[idx]
+                    val src = if (d.sourceLanguage == Language.AUTO) d.detectedLanguage else d.sourceLanguage
+                    persistHistory(
+                        context, d.originalText.trim(), text,
+                        src.code, targetLang.code
+                    )
+                }
+            }
+        }
+
+        val result = dialogues.mapIndexed { i, d ->
+            val translated = cachedMap[i]
+                ?: newlyTranslated[i]
+                ?: d.originalText
+            d.copy(translatedText = translated)
         }
 
         AnalyticsTracker.trackFeatureSuccess(
             "translation",
             System.currentTimeMillis() - startTime,
-            "${dialogues.size} dialogues"
+            "${dialogues.size} dialogues (${cachedMap.size} cached, ${newlyTranslated.size} new)"
         )
+
         return result
     }
 
-    // =====================================================================
-    //  SINGLE-DIALOGUE PIPELINE
-    // =====================================================================
-    private suspend fun translateSingle(
-        dialogue: DialogueBox,
-        service: TranslationService,
-        targetLang: Language,
-        provider: String
-    ): DialogueBox {
-        val text = dialogue.originalText.trim()
-        if (text.isEmpty()) return dialogue   // nothing to translate
-
-        val effectiveSource = if (dialogue.sourceLanguage == Language.AUTO) {
-            dialogue.detectedLanguage
-        } else {
-            dialogue.sourceLanguage
-        }
-
-        // FIX #1: provider is part of the cache key.
-        val cacheKey = buildCacheKey(provider, effectiveSource.code, targetLang.code, text)
-
-        val translatedText = cache.get(cacheKey) ?: run {
-            val result = try {
-                translationSemaphore.withPermit {
-                    service.translate(text, effectiveSource, targetLang)
-                }
-            } catch (ce: CancellationException) {
-                // FIX #5: never swallow coroutine cancellation.
-                throw ce
-            } catch (e: Exception) {
-                // FIX #6: protect the whole batch from one bad call.
-                Log.w(TAG, "Translation threw for: \"$text\"", e)
-                AnalyticsTracker.trackFeatureFail("translation", e.message ?: "unknown")
-                Result.failure(e)
-            }
-
-            val fresh = result.getOrNull()?.trim().orEmpty()
-
-            // FIX #7: only cache successful, non-empty translations.
-            if (fresh.isNotEmpty()) {
-                cache.put(cacheKey, fresh)
-                fresh
-            } else {
-                // Fall back to the original text — still delivered downstream.
-                text
-            }
-        }
-
-        // Persist to history — but only if we actually translated something.
-        if (context != null && translatedText.isNotEmpty() && translatedText != text) {
-            persistHistory(
-                context = context,
-                sourceText = text,
-                translatedText = translatedText,
-                sourceLang = effectiveSource.code,
-                targetLang = targetLang.code
-            )
-        }
-
-        return dialogue.copy(translatedText = translatedText)
-    }
-
-    // =====================================================================
-    //  PUBLIC API — IMAGE (GEMINI VISION)
-    // =====================================================================
     suspend fun translateImageWithGemini(
         bitmap: Bitmap,
         settings: UserSettings
     ): Result<List<DialogueBox>> {
-        // FIX #2: validate API key before hitting the network.
         val apiKey = settings.customApiKey
-        if (apiKey.isNullOrBlank()) {
+        if (apiKey.isBlank()) {
             return Result.failure(
                 IllegalStateException("Gemini API key is missing. Add it in Settings.")
             )
         }
-
         return try {
             GeminiTranslationService(apiKey)
                 .translateImage(bitmap, settings.targetLanguage)
@@ -176,16 +188,10 @@ class TranslationManager(
         }
     }
 
-    // =====================================================================
-    //  CACHE MANAGEMENT
-    // =====================================================================
     fun clearCache() {
         cache.evictAll()
     }
 
-    // =====================================================================
-    //  INTERNAL HELPERS
-    // =====================================================================
     private fun buildCacheKey(
         provider: String,
         sourceCode: String,
@@ -212,8 +218,7 @@ class TranslationManager(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            // FIX #3: log instead of silently swallowing.
-            Log.w(TAG, "Failed to persist translation history", e)
+            Log.w(TAG, "Failed to persist history", e)
         }
     }
 }

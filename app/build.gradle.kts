@@ -22,11 +22,24 @@ android {
     }
 
     buildTypes {
+        debug {
+            buildConfigField(
+                "String",
+                "GEMINI_API_KEY",
+                "\"${project.findProperty("GEMINI_API_KEY") ?: ""}\""
+            )
+        }
         release {
             isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
+            )
+            buildConfigField(
+                "String",
+                "GEMINI_API_KEY",
+                "\"${project.findProperty("GEMINI_API_KEY") ?: ""}\""
             )
         }
     }

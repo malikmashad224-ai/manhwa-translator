@@ -1,22 +1,14 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
 import android.graphics.Bitmap
-import android.graphics.Rect
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.view.PixelCopy
-import android.view.ViewGroup
-import android.webkit.RenderProcessGoneDetail
+import android.graphics.Canvas
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -37,14 +29,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowForward
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.Bookmarks
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -52,13 +42,9 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Translate
-import com.example.data.database.Bookmark
-import com.example.ui.components.BookmarkListModal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -93,20 +79,24 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.adblock.AdBlockManager
 import com.example.browser.AutofillBridge
-import com.example.browser.BrowserWebViewHolder
 import com.example.browser.ReaderModeInjector
+import com.example.browser.BrowserWebViewHolder
+import com.example.browser.WebPageTranslator
+import com.example.translation.TranslationManager
+import androidx.compose.material.icons.filled.Undo
 import com.example.data.SettingsRepository
 import com.example.data.database.AppDatabase
+import com.example.data.database.Bookmark
 import com.example.data.database.BrowserTab
 import com.example.data.database.SavedPassword
 import com.example.data.database.TabGroup
+import com.example.ui.components.BookmarkListModal
 import com.example.ui.components.PasswordManagerModal
 import com.example.ui.components.TabSwitcherModal
 import com.example.ui.components.parseHexColor
 import com.example.ui.theme.MangaAccent
 import com.example.ui.theme.MangaBackground
 import com.example.ui.theme.MangaCardBorder
-import com.example.ui.theme.MangaDark
 import com.example.ui.theme.MangaPrimary
 import com.example.ui.theme.MangaSecondary
 import com.example.ui.theme.MangaSurface
@@ -114,11 +104,12 @@ import com.example.ui.theme.MangaSurfaceVariant
 import com.example.ui.theme.MangaTextPrimary
 import com.example.ui.theme.MangaTextSecondary
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
 import java.net.URLEncoder
 import java.util.UUID
+import kotlin.math.min
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -145,14 +136,13 @@ fun SearchBrowserScreen(
     val openTabs = remember { mutableStateListOf<BrowserTab>() }
     val tabGroups = remember { mutableStateListOf<TabGroup>() }
     var activeTabId by rememberSaveable { mutableStateOf("") }
-    var currentLoadedTabId by remember { mutableStateOf<String?>(null) }
 
-    var currentUrl by rememberSaveable { mutableStateOf("https://rawkuma.com") }
-    var searchInput by remember { mutableStateOf("https://www.google.com") }
+    var currentUrl by rememberSaveable { mutableStateOf("") }
+    var searchInput by remember { mutableStateOf("") }
     var webProgress by remember { mutableIntStateOf(100) }
     var isLoading by remember { mutableStateOf(false) }
     var scrollProgress by remember { mutableFloatStateOf(0f) }
-    var webContentHeight by remember { mutableIntStateOf(1) }
+    var isCapturingFullPage by remember { mutableStateOf(false) }
 
     LaunchedEffect(currentUrl, dbBookmarks) {
         isCurrentPageBookmarked = dbBookmarks.any { it.url == currentUrl }
@@ -167,6 +157,15 @@ fun SearchBrowserScreen(
     var matchingAutofillLogins by remember { mutableStateOf<List<SavedPassword>>(emptyList()) }
 
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
+
+    // In-place web page translation (no context passed => no history rows for every text node)
+    val pageTranslationManager = remember { TranslationManager() }
+    var pageTranslated by remember { mutableStateOf(false) }
+    var isTranslatingPage by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose { BrowserWebViewHolder.register(null) }
+    }
     var currentWebView by remember { mutableStateOf<WebView?>(null) }
 
     val searchShortcuts = listOf(
@@ -180,7 +179,10 @@ fun SearchBrowserScreen(
 
     fun forceEnglishOnGoogle(url: String): String {
         val lower = url.lowercase()
-        if (lower.contains("google.") && (lower.contains("/search") || lower.endsWith("google.com") || lower.contains("google.com/") || lower.contains("google.com?"))) {
+        if (lower.contains("google.") && (lower.contains("/search") ||
+                lower.endsWith("google.com") ||
+                lower.contains("google.com/") ||
+                lower.contains("google.com?"))) {
             if (!lower.contains("hl=")) {
                 val separator = if (url.contains("?")) "&" else "?"
                 return "$url${separator}hl=en&lr=lang_en"
@@ -200,25 +202,23 @@ fun SearchBrowserScreen(
     LaunchedEffect(dbTabs) {
         if (openTabs.isEmpty()) {
             val lastUrl = settingsRepository.getLastVisitedUrl()
-            
+
             if (dbTabs.isNotEmpty()) {
                 openTabs.addAll(dbTabs)
                 val lastActive = settingsRepository.getLastActiveTabId()
-                var restoredTab = dbTabs.find { it.id == lastActive } 
-                    ?: dbTabs.first()
-                
+                var restoredTab = dbTabs.find { it.id == lastActive } ?: dbTabs.first()
+
                 if (lastUrl.isNotBlank()) {
                     restoredTab = restoredTab.copy(url = lastUrl)
                     val idx = openTabs.indexOfFirst { it.id == restoredTab.id }
                     if (idx != -1) openTabs[idx] = restoredTab
                 }
-                
+
                 activeTabId = restoredTab.id
                 searchInput = restoredTab.url
                 currentUrl = restoredTab.url
             } else {
-                val initialUrl = if (lastUrl.isNotBlank()) lastUrl 
-                                else "https://www.google.com"
+                val initialUrl = lastUrl.ifBlank { "https://www.google.com" }
                 val initialTab = BrowserTab(
                     id = UUID.randomUUID().toString(),
                     title = "Google Search",
@@ -229,9 +229,7 @@ fun SearchBrowserScreen(
                 activeTabId = initialTab.id
                 searchInput = initialUrl
                 currentUrl = initialUrl
-                scope.launch(Dispatchers.IO) {
-                    browserDao.insertTab(initialTab)
-                }
+                scope.launch(Dispatchers.IO) { browserDao.insertTab(initialTab) }
             }
         }
     }
@@ -245,27 +243,39 @@ fun SearchBrowserScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            currentWebView?.stopLoading()
+            currentWebView?.let { wv ->
+                try {
+                    wv.stopLoading()
+                    wv.clearHistory()
+                    wv.removeAllViews()
+                    wv.destroy()
+                } catch (_: Exception) {}
+            }
+            currentWebView = null
+            webViewRef.value = null
+
             try {
                 val tabsToSave = openTabs.toList()
                 val savedActiveId = activeTabId
-                // Save active tab ID (handle both sync and suspend versions)
                 try {
                     settingsRepository.setLastActiveTabId(savedActiveId)
-                } catch (e: Exception) {
-                    scope.launch { 
-                        try { settingsRepository.setLastActiveTabId(savedActiveId) } 
-                        catch (_: Exception) {} 
+                } catch (_: Exception) {
+                    scope.launch {
+                        try { settingsRepository.setLastActiveTabId(savedActiveId) }
+                        catch (_: Exception) {}
                     }
                 }
                 scope.launch(Dispatchers.IO) {
                     browserDao.clearAllTabs()
-                    if (tabsToSave.isNotEmpty()) {
-                        browserDao.insertTabs(tabsToSave)
-                    }
+                    if (tabsToSave.isNotEmpty()) browserDao.insertTabs(tabsToSave)
                 }
             } catch (_: Exception) {}
         }
+    }
+
+    LaunchedEffect(settings.adBlockMode) {
+        val wv = webViewRef.value ?: return@LaunchedEffect
+        ReaderModeInjector.applyAdBlockMode(wv, settings.adBlockMode)
     }
 
     fun checkAutofillForUrl(url: String?) {
@@ -289,7 +299,8 @@ fun SearchBrowserScreen(
         } else if (trimmed.contains(".") && !trimmed.contains(" ")) {
             "https://$trimmed"
         } else {
-            "https://www.google.com/search?hl=en&lr=lang_en&q=" + URLEncoder.encode(trimmed, "UTF-8")
+            "https://www.google.com/search?hl=en&lr=lang_en&q=" +
+                    URLEncoder.encode(trimmed, "UTF-8")
         }
         searchInput = url
         loadInWebView(url)
@@ -306,9 +317,7 @@ fun SearchBrowserScreen(
         currentWebView?.evaluateJavascript(js) {
             Toast.makeText(context, "Credentials autofilled for ${cred.domain}", Toast.LENGTH_SHORT).show()
         }
-        scope.launch(Dispatchers.IO) {
-            passwordDao.updateLastUsed(cred.id)
-        }
+        scope.launch(Dispatchers.IO) { passwordDao.updateLastUsed(cred.id) }
     }
 
     fun saveAllTabsToRoom() {
@@ -316,9 +325,100 @@ fun SearchBrowserScreen(
             browserDao.clearAllTabs()
             browserDao.insertTabs(openTabs.toList())
             withContext(Dispatchers.Main) {
-                Toast.makeText(context, "${openTabs.size} Tabs & Groups saved!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "${openTabs.size} Tabs saved!", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    /**
+     * Captures the ENTIRE web page by scrolling and stitching.
+     * OOM-safe: single reusable chunk bitmap. Max 15,000px.
+     */
+    fun captureFullPage(
+        webView: WebView,
+        onProgress: (Int, Int) -> Unit,
+        onComplete: (Bitmap?) -> Unit
+    ) {
+        if (isCapturingFullPage) return
+        isCapturingFullPage = true
+
+        val MAX_HEIGHT_PX = 15000
+        val viewportHeight = webView.height.coerceAtLeast(1)
+        val viewportWidth = webView.width.coerceAtLeast(1)
+
+        webView.evaluateJavascript(
+            """
+            (function() {
+                var d = window.devicePixelRatio || 1;
+                var h = Math.max(
+                    document.body.scrollHeight,
+                    document.documentElement.scrollHeight,
+                    document.body.offsetHeight,
+                    document.documentElement.offsetHeight
+                );
+                return Math.round(h * d);
+            })();
+            """.trimIndent()
+        ) { result ->
+            val pageHeight = result.replace("\"", "").toFloatOrNull()?.toInt() ?: 0
+
+            if (pageHeight <= 0) {
+                isCapturingFullPage = false
+                onComplete(null)
+                return@evaluateJavascript
+            }
+
+            val capturedHeight = min(pageHeight, MAX_HEIGHT_PX)
+            val stepCount = (capturedHeight + viewportHeight - 1) / viewportHeight
+
+            scope.launch {
+                val originalScrollY = webView.scrollY
+                var stitched: Bitmap? = null
+                var reusableChunk: Bitmap? = null
+
+                try {
+                    stitched = Bitmap.createBitmap(
+                        viewportWidth, capturedHeight, Bitmap.Config.ARGB_8888
+                    )
+                    val stitchCanvas = Canvas(stitched)
+
+                    reusableChunk = Bitmap.createBitmap(
+                        viewportWidth, viewportHeight, Bitmap.Config.ARGB_8888
+                    )
+                    val chunkCanvas = Canvas(reusableChunk)
+
+                    for (i in 0 until stepCount) {
+                        val y = i * viewportHeight
+                        val captureHeight = min(viewportHeight, capturedHeight - y)
+                        if (captureHeight <= 0) break
+
+                        webView.scrollTo(0, y)
+                        delay(180)
+
+                        reusableChunk.eraseColor(android.graphics.Color.TRANSPARENT)
+                        webView.draw(chunkCanvas)
+
+                        stitchCanvas.drawBitmap(reusableChunk, 0f, y.toFloat(), null)
+                        onProgress(i + 1, stepCount)
+                    }
+
+                    webView.scrollTo(0, originalScrollY)
+                    reusableChunk.recycle()
+                    isCapturingFullPage = false
+                    onComplete(stitched)
+                } catch (e: Throwable) {
+                    reusableChunk?.recycle()
+                    stitched?.recycle()
+                    webView.scrollTo(0, originalScrollY)
+                    isCapturingFullPage = false
+                    onComplete(null)
+                }
+            }
+        }
+    }
+
+    BackHandler(enabled = currentWebView?.canGoBack() == true) {
+        currentWebView?.goBack()
     }
 
     Box(
@@ -338,14 +438,14 @@ fun SearchBrowserScreen(
                     onClick = { currentWebView?.goBack() },
                     modifier = Modifier.size(36.dp)
                 ) {
-                    Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = MangaTextPrimary)
+                    Icon(Icons.Default.ArrowBack, "Back", tint = MangaTextPrimary)
                 }
 
                 IconButton(
                     onClick = { currentWebView?.goForward() },
                     modifier = Modifier.size(36.dp)
                 ) {
-                    Icon(Icons.Default.ArrowForward, contentDescription = "Forward", tint = MangaTextPrimary)
+                    Icon(Icons.Default.ArrowForward, "Forward", tint = MangaTextPrimary)
                 }
 
                 OutlinedTextField(
@@ -354,7 +454,9 @@ fun SearchBrowserScreen(
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp),
-                    placeholder = { Text("Search or type URL...", fontSize = 12.sp, color = MangaTextSecondary) },
+                    placeholder = {
+                        Text("Search or type URL...", fontSize = 12.sp, color = MangaTextSecondary)
+                    },
                     leadingIcon = {
                         Icon(
                             if (searchInput.startsWith("https://")) Icons.Default.Lock else Icons.Default.Search,
@@ -367,19 +469,17 @@ fun SearchBrowserScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (matchingAutofillLogins.isNotEmpty()) {
                                 IconButton(
-                                    onClick = {
-                                        matchingAutofillLogins.firstOrNull()?.let { performAutofill(it) }
-                                    },
+                                    onClick = { matchingAutofillLogins.firstOrNull()?.let { performAutofill(it) } },
                                     modifier = Modifier.size(28.dp)
                                 ) {
-                                    Icon(Icons.Default.Key, contentDescription = "Autofill Available", tint = MangaPrimary, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Key, "Autofill", tint = MangaPrimary, modifier = Modifier.size(18.dp))
                                 }
                             }
                             IconButton(
                                 onClick = { navigateTo(searchInput) },
                                 modifier = Modifier.size(28.dp)
                             ) {
-                                Icon(Icons.Default.Refresh, contentDescription = "Go", tint = MangaPrimary, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Default.Refresh, "Go", tint = MangaPrimary, modifier = Modifier.size(18.dp))
                             }
                         }
                     },
@@ -420,23 +520,20 @@ fun SearchBrowserScreen(
                         readerModeActive = !readerModeActive
                         settingsRepository.updateSettings { it.copy(readerModeEnabled = readerModeActive) }
                         val wv = webViewRef.value ?: return@IconButton
-                        val script = if (readerModeActive) {
-                            ReaderModeInjector.getEnableScript()
-                        } else {
-                            ReaderModeInjector.getDisableScript()
-                        }
+                        val script = if (readerModeActive) ReaderModeInjector.getEnableScript()
+                        else ReaderModeInjector.getDisableScript()
                         wv.evaluateJavascript(script, null)
-                        android.widget.Toast.makeText(
+                        Toast.makeText(
                             context,
                             if (readerModeActive) "Reader Mode: ON" else "Reader Mode: OFF",
-                            android.widget.Toast.LENGTH_SHORT
+                            Toast.LENGTH_SHORT
                         ).show()
                     },
                     modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         Icons.Default.AutoStories,
-                        contentDescription = "Reader Mode",
+                        "Reader Mode",
                         tint = if (readerModeActive) MangaPrimary else MangaTextSecondary
                     )
                 }
@@ -447,7 +544,7 @@ fun SearchBrowserScreen(
                     onClick = { showPasswordManager = true },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(Icons.Default.Key, contentDescription = "Saved Passwords", tint = MangaSecondary)
+                    Icon(Icons.Default.Key, "Passwords", tint = MangaSecondary)
                 }
 
                 Spacer(modifier = Modifier.width(4.dp))
@@ -457,10 +554,8 @@ fun SearchBrowserScreen(
                         val url = currentUrl
                         val title = searchInput.ifBlank { url }
                         if (isCurrentPageBookmarked) {
-                            scope.launch(Dispatchers.IO) {
-                                bookmarkDao.deleteByUrl(url)
-                            }
-                            android.widget.Toast.makeText(context, "Bookmark removed", android.widget.Toast.LENGTH_SHORT).show()
+                            scope.launch(Dispatchers.IO) { bookmarkDao.deleteByUrl(url) }
+                            Toast.makeText(context, "Bookmark removed", Toast.LENGTH_SHORT).show()
                         } else {
                             scope.launch(Dispatchers.IO) {
                                 bookmarkDao.insertBookmark(
@@ -471,16 +566,15 @@ fun SearchBrowserScreen(
                                         category = "General"
                                     )
                                 )
-                                com.example.analytics.AnalyticsTracker.trackBookmarkAdded("General")
                             }
-                            android.widget.Toast.makeText(context, "Bookmarked!", android.widget.Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Bookmarked!", Toast.LENGTH_SHORT).show()
                         }
                     },
                     modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         if (isCurrentPageBookmarked) Icons.Default.Star else Icons.Default.StarBorder,
-                        contentDescription = "Bookmark",
+                        "Bookmark",
                         tint = if (isCurrentPageBookmarked) MangaPrimary else MangaTextSecondary
                     )
                 }
@@ -498,9 +592,7 @@ fun SearchBrowserScreen(
             if (isLoading && webProgress < 100) {
                 LinearProgressIndicator(
                     progress = { webProgress / 100f },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.5.dp),
+                    modifier = Modifier.fillMaxWidth().height(2.5.dp),
                     color = MangaPrimary,
                     trackColor = Color.Transparent
                 )
@@ -508,10 +600,7 @@ fun SearchBrowserScreen(
 
             if (scrollProgress > 0.01f) {
                 Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp)
-                        .background(MangaSurfaceVariant)
+                    modifier = Modifier.fillMaxWidth().height(2.dp).background(MangaSurfaceVariant)
                 ) {
                     Box(
                         modifier = Modifier
@@ -532,12 +621,7 @@ fun SearchBrowserScreen(
                         .padding(horizontal = 12.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(groupColor)
-                    )
+                    Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(groupColor))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Tab Group: ${activeGroup.title}",
@@ -566,14 +650,11 @@ fun SearchBrowserScreen(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(MangaSurface)
-                                    .clickable {
-                                        com.example.analytics.AnalyticsTracker.trackBookmarkOpened()
-                                        navigateTo(bm.url)
-                                    }
+                                    .clickable { navigateTo(bm.url) }
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text(
-                                    text = bm.title.take(20),
+                                    bm.title.take(20),
                                     color = MangaTextPrimary,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium
@@ -590,7 +671,7 @@ fun SearchBrowserScreen(
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text(
-                                    text = name,
+                                    name,
                                     color = MangaTextPrimary,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium
@@ -607,9 +688,14 @@ fun SearchBrowserScreen(
                         .background(MangaAccent.copy(alpha = 0.2f))
                         .padding(horizontal = 8.dp, vertical = 3.dp)
                 ) {
-                    Icon(Icons.Default.Security, contentDescription = null, tint = MangaAccent, modifier = Modifier.size(12.dp))
+                    Icon(Icons.Default.Security, null, tint = MangaAccent, modifier = Modifier.size(12.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text(text = "$blockedCount Blocked", color = MangaAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "$blockedCount Blocked",
+                        color = MangaAccent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
 
@@ -625,25 +711,23 @@ fun SearchBrowserScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Lock, contentDescription = null, tint = MangaPrimary, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Lock, null, tint = MangaPrimary, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Autofill as ${cred.username} for ${cred.domain}",
+                                "Autofill as ${cred.username}",
                                 color = MangaTextPrimary,
                                 fontSize = 11.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-
                         Button(
                             onClick = { performAutofill(cred) },
                             colors = ButtonDefaults.buttonColors(containerColor = MangaPrimary),
                             shape = RoundedCornerShape(8.dp),
-                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.height(28.dp)
                         ) {
-                            Text("Fill Now", fontSize = 11.sp, color = Color.White)
+                            Text("Fill", fontSize = 11.sp, color = Color.White)
                         }
                     }
                 }
@@ -651,12 +735,32 @@ fun SearchBrowserScreen(
 
             AndroidView(
                 factory = { ctx ->
-                    android.webkit.WebView(ctx).apply {
+                    WebView(ctx).apply {
                         webViewRef.value = this
                         currentWebView = this
-                        this.settings.javaScriptEnabled = true
-                        this.settings.domStorageEnabled = true
-                        this.settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
+                        BrowserWebViewHolder.register(this)
+                        val cookieManager = android.webkit.CookieManager.getInstance()
+                        cookieManager.setAcceptCookie(true)
+                        cookieManager.setAcceptThirdPartyCookies(this, true)
+
+                        getSettings().apply {
+                            javaScriptEnabled = true
+                            domStorageEnabled = true
+                            databaseEnabled = true
+                            loadWithOverviewMode = true
+                            useWideViewPort = true
+                            builtInZoomControls = true
+                            displayZoomControls = false
+                            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
+                        }
+
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                webProgress = newProgress
+                                isLoading = newProgress in 1..99
+                            }
+                        }
 
                         addJavascriptInterface(object {
                             @android.webkit.JavascriptInterface
@@ -665,39 +769,34 @@ fun SearchBrowserScreen(
                             }
                         }, "AndroidScrollTracker")
 
-                        webViewClient = object : android.webkit.WebViewClient() {
+                        webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
-                                view: android.webkit.WebView?,
-                                request: android.webkit.WebResourceRequest?
+                                view: WebView?,
+                                request: WebResourceRequest?
                             ): Boolean = false
+
                             override fun onPageStarted(
-                                view: android.webkit.WebView?,
+                                view: WebView?,
                                 url: String?,
-                                favicon: android.graphics.Bitmap?
+                                favicon: Bitmap?
                             ) {
                                 scrollProgress = 0f
+                                pageTranslated = false
                                 url?.let {
                                     currentUrl = it
                                     searchInput = it
                                     settingsRepository.saveLastVisitedUrl(it)
                                 }
                             }
-                            override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 if (readerModeActive && view != null) {
-                                    view.evaluateJavascript(
-                                        ReaderModeInjector.getEnableScript(), null
-                                    )
+                                    view.evaluateJavascript(ReaderModeInjector.getEnableScript(), null)
                                 }
 
-                                // Apply ad block based on user mode
-                                val adBlockScript = when (settings.adBlockMode.lowercase()) {
-                                    "off" -> null
-                                    "aggressive" -> ReaderModeInjector.getAggressiveAdBlockScript()
-                                    else -> ReaderModeInjector.getBalancedAdBlockScript()
-                                }
-                                adBlockScript?.let { script ->
-                                    view?.evaluateJavascript(script, null)
+                                view?.let {
+                                    ReaderModeInjector.applyAdBlockMode(it, settings.adBlockMode)
                                 }
 
                                 view?.evaluateJavascript("""
@@ -717,15 +816,13 @@ fun SearchBrowserScreen(
                                 """.trimIndent(), null)
                             }
                         }
+
                         val startupUrl = if (currentUrl.isNotBlank()) currentUrl
-                                         else settingsRepository.getLastVisitedUrl()
-                                         .ifBlank { "https://www.google.com" }
+                        else settingsRepository.getLastVisitedUrl().ifBlank { "https://www.google.com" }
                         loadUrl(startupUrl)
                     }
                 },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
+                modifier = Modifier.fillMaxWidth().weight(1f),
                 update = { wv ->
                     webViewRef.value = wv
                     currentWebView = wv
@@ -733,36 +830,112 @@ fun SearchBrowserScreen(
             )
         }
 
-        // Translate Page button — now delegates to Full Screen Translate
-        FloatingActionButton(
-            onClick = {
-                val service = com.example.service.FloatingOverlayService.instance
-                if (service == null) {
-                    android.widget.Toast.makeText(
-                        context,
-                        "Please start the floating overlay first",
-                        android.widget.Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    android.widget.Toast.makeText(
-                        context, "Translating page...", android.widget.Toast.LENGTH_SHORT
-                    ).show()
-                    service.triggerFullTranslate()
-                }
-            },
+        // Bottom-Right FABs — Green Full Page + Purple Translate Page
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(20.dp),
-            containerColor = MangaPrimary,
-            contentColor = Color.White
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // Show original text again (only visible after an in-place translation)
+            if (pageTranslated) {
+                FloatingActionButton(
+                    onClick = {
+                        scope.launch {
+                            webViewRef.value?.let { WebPageTranslator.restore(it) }
+                            pageTranslated = false
+                        }
+                    },
+                    containerColor = Color(0xFF475569),
+                    contentColor = Color.White,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Icon(Icons.Default.Undo, contentDescription = "Show original")
+                }
+            }
+
+            // Green Full Page Translate Button
+            FloatingActionButton(
+                onClick = {
+                    val service = com.example.service.FloatingOverlayService.instance
+                    val wv = webViewRef.value
+                    if (service == null || wv == null) {
+                        Toast.makeText(context, "Start overlay first", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "Capturing full page...", Toast.LENGTH_SHORT).show()
+                        captureFullPage(
+                            webView = wv,
+                            onProgress = { current, total ->
+                                service.updateFullPageProgress(current, total)
+                            },
+                            onComplete = { fullBitmap ->
+                                if (fullBitmap != null) {
+                                    service.translateFullPage(fullBitmap)
+                                } else {
+                                    Toast.makeText(context, "Full page capture failed", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                    }
+                },
+                containerColor = MangaSecondary,
+                contentColor = Color.White,
+                modifier = Modifier.size(52.dp)
             ) {
-                Icon(Icons.Default.Translate, contentDescription = "Translate Page")
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Translate Page", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Icon(Icons.Default.Description, contentDescription = "Full Page Translate")
+            }
+
+            // Purple Translate Page Button
+            FloatingActionButton(
+                onClick = {
+                    val wv = webViewRef.value
+                    if (wv == null) {
+                        Toast.makeText(context, "Page is not ready", Toast.LENGTH_SHORT).show()
+                    } else if (!isTranslatingPage) {
+                        isTranslatingPage = true
+                        Toast.makeText(context, "Translating page...", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            try {
+                                // 1) Translate the real page text in place (keeps layout, fonts, tables)
+                                val count = WebPageTranslator.translate(
+                                    wv, pageTranslationManager, settings
+                                )
+                                if (count > 0) pageTranslated = true
+
+                                // 2) Little or no page text => the text is probably inside images.
+                                //    Use the screenshot overlay for that (needs the floating overlay running).
+                                if (count < 5) {
+                                    val service = com.example.service.FloatingOverlayService.instance
+                                    if (service != null) {
+                                        service.triggerFullTranslate()
+                                    } else if (count == 0) {
+                                        Toast.makeText(
+                                            context,
+                                            "No page text found. Start the floating overlay to translate text inside images.",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Translate failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                            } finally {
+                                isTranslatingPage = false
+                            }
+                        }
+                    }
+                },
+                containerColor = MangaPrimary,
+                contentColor = Color.White
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Translate, contentDescription = "Translate Page")
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Translate Page", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
             }
         }
     }
@@ -774,10 +947,9 @@ fun SearchBrowserScreen(
             activeTabId = activeTabId,
             onSelectTab = { tabId ->
                 activeTabId = tabId
-                val targetTab = openTabs.find { it.id == tabId }
-                if (targetTab != null) {
-                    searchInput = targetTab.url
-                    loadInWebView(targetTab.url)
+                openTabs.find { it.id == tabId }?.let {
+                    searchInput = it.url
+                    loadInWebView(it.url)
                 }
             },
             onCloseTab = { tabId ->
@@ -786,7 +958,8 @@ fun SearchBrowserScreen(
                     openTabs.removeAt(idx)
                     if (activeTabId == tabId) {
                         if (openTabs.isNotEmpty()) {
-                            val nextTab = openTabs.getOrNull(idx.coerceAtMost(openTabs.lastIndex)) ?: openTabs.first()
+                            val nextTab = openTabs.getOrNull(idx.coerceAtMost(openTabs.lastIndex))
+                                ?: openTabs.first()
                             activeTabId = nextTab.id
                             searchInput = nextTab.url
                             loadInWebView(nextTab.url)
@@ -830,32 +1003,22 @@ fun SearchBrowserScreen(
                 tabGroups.add(group)
                 scope.launch(Dispatchers.IO) {
                     browserDao.insertGroup(group)
-                    if (tabId != null) {
-                        browserDao.setTabGroup(tabId, group.id)
-                    }
+                    if (tabId != null) browserDao.setTabGroup(tabId, group.id)
                 }
                 if (tabId != null) {
                     val idx = openTabs.indexOfFirst { it.id == tabId }
-                    if (idx != -1) {
-                        openTabs[idx] = openTabs[idx].copy(groupId = group.id)
-                    }
+                    if (idx != -1) openTabs[idx] = openTabs[idx].copy(groupId = group.id)
                 }
             },
             onAssignTabToGroup = { tabId, groupId ->
                 val idx = openTabs.indexOfFirst { it.id == tabId }
-                if (idx != -1) {
-                    openTabs[idx] = openTabs[idx].copy(groupId = groupId)
-                }
-                scope.launch(Dispatchers.IO) {
-                    browserDao.setTabGroup(tabId, groupId)
-                }
+                if (idx != -1) openTabs[idx] = openTabs[idx].copy(groupId = groupId)
+                scope.launch(Dispatchers.IO) { browserDao.setTabGroup(tabId, groupId) }
             },
             onDeleteGroup = { groupId ->
                 tabGroups.removeAll { it.id == groupId }
                 openTabs.forEachIndexed { i, tab ->
-                    if (tab.groupId == groupId) {
-                        openTabs[i] = tab.copy(groupId = null)
-                    }
+                    if (tab.groupId == groupId) openTabs[i] = tab.copy(groupId = null)
                 }
                 scope.launch(Dispatchers.IO) {
                     browserDao.deleteGroupById(groupId)
@@ -890,14 +1053,14 @@ fun SearchBrowserScreen(
             onDismissRequest = { showSavePasswordPrompt = null },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Lock, contentDescription = null, tint = MangaPrimary)
+                    Icon(Icons.Default.Lock, null, tint = MangaPrimary)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Save Password?", color = MangaTextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                 }
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Do you want to save your password for ${prompt.domain} in your local encrypted password vault?", color = MangaTextSecondary, fontSize = 13.sp)
+                    Text("Save password for ${prompt.domain}?", color = MangaTextSecondary, fontSize = 13.sp)
                     Text("Username: ${prompt.username.ifBlank { "(default)" }}", color = MangaTextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 }
             },
@@ -907,16 +1070,14 @@ fun SearchBrowserScreen(
                         scope.launch(Dispatchers.IO) {
                             passwordDao.insertPassword(prompt)
                             withContext(Dispatchers.Main) {
-                                Toast.makeText(context, "Password saved for ${prompt.domain}", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Password saved", Toast.LENGTH_SHORT).show()
                                 showSavePasswordPrompt = null
                                 checkAutofillForUrl(currentWebView?.url)
                             }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MangaPrimary)
-                ) {
-                    Text("Save Password", color = Color.White)
-                }
+                ) { Text("Save", color = Color.White) }
             },
             dismissButton = {
                 TextButton(onClick = { showSavePasswordPrompt = null }) {
@@ -932,7 +1093,6 @@ fun SearchBrowserScreen(
             bookmarks = dbBookmarks,
             onOpenBookmark = { bm ->
                 showBookmarkList = false
-                com.example.analytics.AnalyticsTracker.trackBookmarkOpened()
                 searchInput = bm.url
                 navigateTo(bm.url)
             },
@@ -949,7 +1109,6 @@ fun SearchBrowserScreen(
                             category = category
                         )
                     )
-                    com.example.analytics.AnalyticsTracker.trackBookmarkAdded(category)
                 }
             },
             onDismiss = { showBookmarkList = false }

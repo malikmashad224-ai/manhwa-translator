@@ -1,0 +1,12 @@
+/app/build/
+/build/
+.gradle/
+.idea/
+.build-outputs/
+*.iml
+local.properties
+.DS_Store
+.apt_generated/
+.navigation/
+debug.keystore
+debug.keystore.base64

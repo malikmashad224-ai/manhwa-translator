@@ -14,9 +14,10 @@ class ManhwaTranslatorApp : Application() {
 
     companion object {
         private const val TAG = "ManhwaApp"
-        lateinit var analytics: FirebaseAnalytics
+        // FIX: Make nullable to prevent crash if Firebase fails to init
+        var analytics: FirebaseAnalytics? = null
             private set
-        lateinit var crashlytics: FirebaseCrashlytics
+        var crashlytics: FirebaseCrashlytics? = null
             private set
     }
 
@@ -26,12 +27,16 @@ class ManhwaTranslatorApp : Application() {
             FirebaseApp.initializeApp(this)
             analytics = Firebase.analytics
             crashlytics = Firebase.crashlytics
+            
             val settingsRepo = SettingsRepository.getInstance(this)
-            crashlytics.setCrashlyticsCollectionEnabled(settingsRepo.settings.value.crashReportingEnabled)
-            analytics.logEvent("app_opened", null)
+            crashlytics?.setCrashlyticsCollectionEnabled(settingsRepo.settings.value.crashReportingEnabled)
+            analytics?.logEvent("app_opened", null)
             Log.d(TAG, "Firebase initialized successfully")
         } catch (e: Exception) {
-            Log.e(TAG, "Firebase init failed", e)
+            Log.e(TAG, "Firebase init failed. App will run without analytics.", e)
+            // Gracefully degrade, no crash
+            analytics = null
+            crashlytics = null
         }
     }
 }

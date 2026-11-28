@@ -7,11 +7,10 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Rect
 import android.util.Log
+import com.example.analytics.AnalyticsTracker
 import com.example.model.DialogueBox
 import com.example.model.Language
 import com.example.model.UserSettings
-import com.example.analytics.AnalyticsTracker
-import com.example.translation.FontSizeMatcher
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -21,34 +20,44 @@ import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.UUID
+import kotlin.math.max
+import kotlin.math.min
 
 class DialogueBoxDetector {
 
     companion object {
         private const val TAG = "DialogueBoxDetector"
 
-        // Padding added around ML Kit's detected bounding box
-        private const val RECT_PADDING = 8
+        /** Small padding around the merged paragraph rect (px). */
+        private const val RECT_PADDING = 4
 
-        // Merge distance threshold (vertical pixels)
-        private const val MERGE_VERTICAL_THRESHOLD = 10
+        /** Lines shorter than this are UI noise / artwork fragments. */
+        private const val MIN_LINE_HEIGHT_PX = 12
 
-        // Overlap threshold for duplicate detection (0..1)
+        /** Two lines belong to one paragraph if the gap is <= this x the smaller line height. */
+        private const val MAX_GAP_FACTOR = 0.65f
+
+        /** Required horizontal overlap, relative to the narrower line. */
+        private const val MIN_H_OVERLAP = 0.5f
+
+        /** Lines with very different heights are different text styles (title vs body). */
+        private const val MAX_HEIGHT_RATIO = 1.6f
+
+        /** ML Kit line box height -> font size in px. */
+        private const val FONT_FROM_LINE_HEIGHT = 0.88f
+
         private const val DEDUP_OVERLAP_RATIO = 0.5f
     }
 
     private val koreanRecognizer by lazy {
         TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
     }
-
     private val chineseRecognizer by lazy {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }
-
     private val japaneseRecognizer by lazy {
         TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
     }
-
     private val latinRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
@@ -57,9 +66,11 @@ class DialogueBoxDetector {
         Language.KOREAN -> koreanRecognizer
         Language.CHINESE -> chineseRecognizer
         Language.JAPANESE -> japaneseRecognizer
-        Language.AUTO -> koreanRecognizer // Default for manhwa
+        Language.AUTO -> koreanRecognizer // default for manhwa
         else -> latinRecognizer
     }
+
+    private data class OcrLine(val text: String, val rect: Rect)
 
     suspend fun detectDialogueBoxes(
         sourceBitmap: Bitmap,
@@ -67,30 +78,33 @@ class DialogueBoxDetector {
         cropRect: Rect? = null
     ): List<DialogueBox> {
         val startTime = System.currentTimeMillis()
+        val temps = mutableListOf<Bitmap>()
+
         // ---- 1) Crop if needed ----
         val workingBitmap = if (cropRect != null) {
             val safeLeft = cropRect.left.coerceIn(0, sourceBitmap.width - 1)
             val safeTop = cropRect.top.coerceIn(0, sourceBitmap.height - 1)
-            val safeWidth = (cropRect.width()).coerceIn(1, sourceBitmap.width - safeLeft)
-            val safeHeight = (cropRect.height()).coerceIn(1, sourceBitmap.height - safeTop)
+            val safeWidth = cropRect.width().coerceIn(1, sourceBitmap.width - safeLeft)
+            val safeHeight = cropRect.height().coerceIn(1, sourceBitmap.height - safeTop)
             Bitmap.createBitmap(sourceBitmap, safeLeft, safeTop, safeWidth, safeHeight)
+                .also { temps.add(it) }
         } else {
             sourceBitmap
         }
 
-        // ---- 2) Pre-process (contrast + upscale) ----
+        // ---- 2) Pre-process ----
         var processed = workingBitmap
         if (settings.enhanceContrast) {
-            processed = BitmapUtils.enhanceContrast(processed)
+            processed = BitmapUtils.enhanceContrast(processed).also { temps.add(it) }
         }
         if (settings.upscaleSmallText && (processed.width < 1080 || processed.height < 1920)) {
-            processed = BitmapUtils.upscaleBitmap(processed, 1.5f)
+            processed = BitmapUtils.upscaleBitmap(processed, 1.5f).also { temps.add(it) }
         }
 
         val recognizer = getRecognizer(settings.sourceLanguage)
 
-        // ---- 3) FIRST PASS: normal image ----
-        val mlkitText: Text? = try {
+        // ---- 3) Pass 1: normal image ----
+        val normalText: Text? = try {
             Tasks.await(recognizer.process(InputImage.fromBitmap(processed, 0)))
         } catch (e: Exception) {
             Log.e(TAG, "Pass 1 failed", e)
@@ -98,252 +112,225 @@ class DialogueBoxDetector {
             null
         }
 
-        // ---- 4) SECOND PASS: inverted image (white-on-dark text) ----
+        // ---- 4) Pass 2: inverted image (light text on dark) ----
         val invertedText: Text? = try {
-            val invertedBitmap = Bitmap.createBitmap(
-                processed.width, processed.height, Bitmap.Config.ARGB_8888
-            )
-            val invCanvas = Canvas(invertedBitmap)
-            val invPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            val invMatrix = ColorMatrix(floatArrayOf(
-                -1f, 0f, 0f, 0f, 255f,
-                0f, -1f, 0f, 0f, 255f,
-                0f, 0f, -1f, 0f, 255f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-            invPaint.colorFilter = ColorMatrixColorFilter(invMatrix)
-            invCanvas.drawBitmap(processed, 0f, 0f, invPaint)
-
-            val result = Tasks.await(
-                recognizer.process(InputImage.fromBitmap(invertedBitmap, 0))
-            )
-            invertedBitmap.recycle()
-            result
+            val inv = Bitmap.createBitmap(processed.width, processed.height, Bitmap.Config.ARGB_8888)
+            val invPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                colorFilter = ColorMatrixColorFilter(
+                    ColorMatrix(
+                        floatArrayOf(
+                            -1f, 0f, 0f, 0f, 255f,
+                            0f, -1f, 0f, 0f, 255f,
+                            0f, 0f, -1f, 0f, 255f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
+            }
+            Canvas(inv).drawBitmap(processed, 0f, 0f, invPaint)
+            val r = Tasks.await(recognizer.process(InputImage.fromBitmap(inv, 0)))
+            inv.recycle()
+            r
         } catch (e: Exception) {
             Log.e(TAG, "Pass 2 (inverted) failed", e)
-            AnalyticsTracker.trackFeatureFail("ocr_detection", e.message ?: "unknown")
             null
         }
 
-        Log.d(TAG, "Pass 1 blocks: ${mlkitText?.textBlocks?.size ?: 0}")
-        Log.d(TAG, "Pass 2 blocks: ${invertedText?.textBlocks?.size ?: 0}")
-
-        // ---- 5) Coordinate mapping ----
+        // ---- 5) Coordinate mapping (computed BEFORE recycling temp bitmaps) ----
         val scaleX = workingBitmap.width.toFloat() / processed.width.toFloat()
         val scaleY = workingBitmap.height.toFloat() / processed.height.toFloat()
         val offsetX = cropRect?.left ?: 0
         val offsetY = cropRect?.top ?: 0
+        val srcW = sourceBitmap.width
+        val srcH = sourceBitmap.height
 
-        // ---- 6) Combine both passes with deduplication ----
-        val allBlocks = mutableListOf<Pair<Text.TextBlock, Boolean>>()
-        mlkitText?.let { for (b in it.textBlocks) allBlocks.add(b to false) }
-        invertedText?.let { for (b in it.textBlocks) allBlocks.add(b to true) }
+        for (b in temps) {
+            if (b !== sourceBitmap) try { b.recycle() } catch (_: Throwable) {}
+        }
 
-        val acceptedRects = mutableListOf<Rect>()
-        val boxes = mutableListOf<DialogueBox>()
-
-        for ((block, fromInverted) in allBlocks) {
-            val text = block.text.trim()
-            if (text.isBlank() || text.length < 1) continue
-
-            val blockBox = block.boundingBox ?: continue
-
-            // Map coordinates back to original screen space
-            val left = (blockBox.left * scaleX).toInt() + offsetX
-            val top = (blockBox.top * scaleY).toInt() + offsetY
-            val right = (blockBox.right * scaleX).toInt() + offsetX
-            val bottom = (blockBox.bottom * scaleY).toInt() + offsetY
-
-            val paddedLeft = (left - RECT_PADDING).coerceAtLeast(0)
-            val paddedTop = (top - RECT_PADDING).coerceAtLeast(0)
-            val paddedRight = (right + RECT_PADDING).coerceAtMost(sourceBitmap.width)
-            val paddedBottom = (bottom + RECT_PADDING).coerceAtMost(sourceBitmap.height)
-
-            val fullRect = Rect(paddedLeft, paddedTop, paddedRight, paddedBottom)
-            if (fullRect.width() <= 2 || fullRect.height() <= 2) continue
-
-            // Skip if overlapping with an already-accepted box
-            val isDuplicate = acceptedRects.any { existing ->
-                computeOverlapRatio(existing, fullRect) > DEDUP_OVERLAP_RATIO
+        // ---- 6) Collect LINES from both passes, de-duplicated ----
+        val lines = mutableListOf<OcrLine>()
+        fun collect(t: Text?) {
+            if (t == null) return
+            for (block in t.textBlocks) for (line in block.lines) {
+                val txt = line.text.trim()
+                if (txt.isEmpty() || txt.none { it.isLetter() }) continue // skip numbers / symbols
+                val bb = line.boundingBox ?: continue
+                val rect = Rect(
+                    ((bb.left * scaleX).toInt() + offsetX).coerceIn(0, srcW),
+                    ((bb.top * scaleY).toInt() + offsetY).coerceIn(0, srcH),
+                    ((bb.right * scaleX).toInt() + offsetX).coerceIn(0, srcW),
+                    ((bb.bottom * scaleY).toInt() + offsetY).coerceIn(0, srcH)
+                )
+                if (rect.height() < MIN_LINE_HEIGHT_PX || rect.width() < 4) continue
+                if (lines.any { overlapRatio(it.rect, rect) > DEDUP_OVERLAP_RATIO }) continue
+                lines.add(OcrLine(txt, rect))
             }
-            if (isDuplicate) continue
+        }
+        collect(normalText)
+        collect(invertedText)
 
-            acceptedRects.add(fullRect)
+        Log.d(TAG, "Lines after dedup: ${lines.size}")
 
-            // ---- Sample colors ----
+        // ---- 7) Group lines into paragraphs ----
+        val groups = groupLines(lines)
+
+        // ---- 8) Build DialogueBoxes ----
+        val boxes = mutableListOf<DialogueBox>()
+        for (group in groups) {
+            val ordered = group.sortedWith(compareBy({ it.rect.top }, { it.rect.left }))
+            val text = ordered.joinToString(" ") { it.text }.trim()
+            if (text.length == 1 && text[0].code < 0x2E80) continue // lone Latin char
+
+            val union = Rect(ordered[0].rect)
+            for (l in ordered) union.union(l.rect)
+            val padded = Rect(
+                (union.left - RECT_PADDING).coerceAtLeast(0),
+                (union.top - RECT_PADDING).coerceAtLeast(0),
+                (union.right + RECT_PADDING).coerceAtMost(srcW),
+                (union.bottom + RECT_PADDING).coerceAtMost(srcH)
+            )
+            if (padded.width() <= 2 || padded.height() <= 2) continue
+
+            val detected = Language.detectFromText(text)
+            if (isAlreadyTarget(text, detected, settings)) continue
+
+            val heights = ordered.map { it.rect.height() }.sorted()
+            val medianLineH = heights[heights.size / 2]
+            val fontPx = (medianLineH * FONT_FROM_LINE_HEIGHT).coerceIn(8f, 96f)
+
             val bgColor = if (settings.maskOriginalText) {
-                BitmapUtils.sampleBackgroundColor(sourceBitmap, fullRect)
+                BitmapUtils.sampleBackgroundColor(sourceBitmap, padded)
             } else {
                 android.graphics.Color.WHITE
             }
-            val textColor = BitmapUtils.sampleTextColor(sourceBitmap, fullRect, bgColor)
-
-            // ---- Language + font size ----
-            val detected = Language.detectFromText(text)
-            val estimatedFontPx = FontSizeMatcher.estimateOriginalFontSizePx(fullRect, text)
+            val textColor = BitmapUtils.sampleTextColor(sourceBitmap, padded, bgColor)
 
             boxes.add(
                 DialogueBox(
                     id = UUID.randomUUID().toString(),
-                    rect = fullRect,
+                    rect = padded,
                     originalText = text,
                     translatedText = "",
                     sourceLanguage = settings.sourceLanguage,
                     detectedLanguage = if (detected == Language.AUTO) Language.KOREAN else detected,
                     backgroundColor = bgColor,
                     textColor = textColor,
-                    cornerRadius = if (fromInverted) 8f else 20f,
-                    originalFontSizePx = estimatedFontPx
+                    cornerRadius = 16f,
+                    originalFontSizePx = fontPx
                 )
             )
         }
 
-        Log.d(TAG, "Total boxes after dedup: ${boxes.size}")
-
+        Log.d(TAG, "Paragraph boxes: ${boxes.size}")
         AnalyticsTracker.trackFeatureSuccess(
             "ocr_detection",
             System.currentTimeMillis() - startTime,
             "${boxes.size} boxes"
         )
-
-        return mergeAdjacentBoxes(boxes)
+        return boxes
     }
 
-    /**
-     * Compute the overlap ratio between two rectangles.
-     * 0.0 = no overlap, 1.0 = full overlap
-     */
-    private fun computeOverlapRatio(a: Rect, b: Rect): Float {
-        val overlapLeft = Math.max(a.left, b.left)
-        val overlapTop = Math.max(a.top, b.top)
-        val overlapRight = Math.min(a.right, b.right)
-        val overlapBottom = Math.min(a.bottom, b.bottom)
+    // ------------------------------------------------------------------
+    // Grouping
+    // ------------------------------------------------------------------
 
-        if (overlapRight <= overlapLeft || overlapBottom <= overlapTop) return 0f
+    private fun groupLines(lines: List<OcrLine>): List<List<OcrLine>> {
+        if (lines.isEmpty()) return emptyList()
+        val sorted = lines.sortedWith(compareBy({ it.rect.top }, { it.rect.left }))
+        val parent = IntArray(sorted.size) { it }
 
-        val overlapArea = (overlapRight - overlapLeft).toLong() *
-                (overlapBottom - overlapTop).toLong()
-        val smallerArea = Math.min(
+        fun find(x: Int): Int {
+            var a = x
+            while (parent[a] != a) {
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            }
+            return a
+        }
+
+        fun union(a: Int, b: Int) {
+            val ra = find(a)
+            val rb = find(b)
+            if (ra != rb) parent[rb] = ra
+        }
+
+        for (i in sorted.indices) {
+            val a = sorted[i].rect
+            for (j in i + 1 until sorted.size) {
+                val b = sorted[j].rect
+                if (b.top > a.bottom + a.height()) break // sorted by top: nothing further can join
+                if (shouldJoin(a, b)) union(i, j)
+            }
+        }
+
+        val map = LinkedHashMap<Int, MutableList<OcrLine>>()
+        for (i in sorted.indices) map.getOrPut(find(i)) { mutableListOf() }.add(sorted[i])
+        return map.values.toList()
+    }
+
+    /** [a] starts at or above [b]. True if b looks like the next line of the same paragraph. */
+    private fun shouldJoin(a: Rect, b: Rect): Boolean {
+        val hMin = min(a.height(), b.height()).toFloat()
+        val hMax = max(a.height(), b.height()).toFloat()
+        if (hMax / hMin > MAX_HEIGHT_RATIO) return false
+
+        val gap = b.top - a.bottom
+        if (gap > hMin * MAX_GAP_FACTOR) return false
+
+        // Same row (side by side) is NOT the next line
+        val vOverlap = min(a.bottom, b.bottom) - max(a.top, b.top)
+        if (vOverlap > hMin * 0.5f) return false
+
+        val hOverlap = min(a.right, b.right) - max(a.left, b.left)
+        if (hOverlap <= 0) return false
+        val narrower = min(a.width(), b.width()).toFloat()
+        return hOverlap / narrower >= MIN_H_OVERLAP
+    }
+
+    // ------------------------------------------------------------------
+    // Filters
+    // ------------------------------------------------------------------
+
+    private fun isAlreadyTarget(text: String, detected: Language, settings: UserSettings): Boolean {
+        val target = settings.targetLanguage
+        if (target == Language.AUTO) return false
+        if (detected != Language.AUTO && detected == target) return true
+
+        // Latin text (badges like "EN", brand names) when translating a CJK page to English
+        if (target == Language.ENGLISH && isMostlyLatin(text)) {
+            val src = settings.sourceLanguage
+            if (src == Language.AUTO || src == Language.KOREAN ||
+                src == Language.CHINESE || src == Language.JAPANESE || src == Language.ENGLISH
+            ) return true
+        }
+        return false
+    }
+
+    private fun isMostlyLatin(text: String): Boolean {
+        var letters = 0
+        var latin = 0
+        for (ch in text) {
+            if (!ch.isLetter()) continue
+            letters++
+            val c = ch.code
+            if ((c in 'A'.code..'Z'.code) || (c in 'a'.code..'z'.code) || c in 0x00C0..0x024F) latin++
+        }
+        return letters > 0 && latin.toFloat() / letters >= 0.8f
+    }
+
+    private fun overlapRatio(a: Rect, b: Rect): Float {
+        val l = max(a.left, b.left)
+        val t = max(a.top, b.top)
+        val r = min(a.right, b.right)
+        val bt = min(a.bottom, b.bottom)
+        if (r <= l || bt <= t) return 0f
+        val inter = (r - l).toLong() * (bt - t).toLong()
+        val smaller = min(
             a.width().toLong() * a.height().toLong(),
             b.width().toLong() * b.height().toLong()
         )
-        if (smallerArea <= 0L) return 0f
-        return (overlapArea.toFloat() / smallerArea.toFloat()).coerceIn(0f, 1f)
-    }
-
-    private fun mergeAdjacentBoxes(boxes: List<DialogueBox>): List<DialogueBox> {
-        if (boxes.size <= 1) return boxes
-
-        val result = mutableListOf<DialogueBox>()
-        val sorted = boxes.sortedWith(compareBy({ it.rect.top }, { it.rect.left })).toMutableList()
-
-        while (sorted.isNotEmpty()) {
-            var current = sorted.removeAt(0)
-            var merged = true
-
-            while (merged) {
-                merged = false
-                val it = sorted.iterator()
-                while (it.hasNext()) {
-                    val other = it.next()
-                    val verticalDistance = other.rect.top - current.rect.bottom
-                    val horizontalOverlap = Math.max(
-                        0,
-                        Math.min(current.rect.right, other.rect.right) -
-                                Math.max(current.rect.left, other.rect.left)
-                    )
-
-                    // Merge if lines are vertically close (speech bubble lines)
-                    // IMPORTANT: threshold is small so webpage paragraphs don't merge
-                    if (verticalDistance in -MERGE_VERTICAL_THRESHOLD..MERGE_VERTICAL_THRESHOLD &&
-                        horizontalOverlap > 20
-                    ) {
-                        val mergedRect = Rect(
-                            Math.min(current.rect.left, other.rect.left),
-                            Math.min(current.rect.top, other.rect.top),
-                            Math.max(current.rect.right, other.rect.right),
-                            Math.max(current.rect.bottom, other.rect.bottom)
-                        )
-                        val mergedText = "${current.originalText}\n${other.originalText}"
-                        current = current.copy(
-                            rect = mergedRect,
-                            originalText = mergedText,
-                            originalFontSizePx = FontSizeMatcher
-                                .estimateOriginalFontSizePx(mergedRect, mergedText)
-                        )
-                        it.remove()
-                        merged = true
-                        break
-                    }
-                }
-            }
-            result.add(current)
-        }
-
-        return result
-    }
-
-    /**
-     * Checks if a region has high color variance (artwork rather than speech bubble).
-     */
-    private fun isColorfulRegion(
-        bitmap: android.graphics.Bitmap,
-        rect: android.graphics.Rect,
-        threshold: Int = 100
-    ): Boolean {
-        if (rect.width() <= 0 || rect.height() <= 0) return false
-
-        // Smaller regions are more likely to be artwork fragments
-        val effectiveThreshold = if (rect.width() < 150 || rect.height() < 60) {
-            threshold - 20
-        } else {
-            threshold
-        }
-
-        val stepX = (rect.width() / 8).coerceAtLeast(1)
-        val stepY = (rect.height() / 8).coerceAtLeast(1)
-        var sumR = 0.0
-        var sumG = 0.0
-        var sumB = 0.0
-        var count = 0
-
-        val rValues = mutableListOf<Int>()
-        val gValues = mutableListOf<Int>()
-        val bValues = mutableListOf<Int>()
-
-        for (y in rect.top until rect.bottom step stepY) {
-            if (y >= bitmap.height) break
-            for (x in rect.left until rect.right step stepX) {
-                if (x >= bitmap.width) break
-                val pixel = bitmap.getPixel(x, y)
-                val r = android.graphics.Color.red(pixel)
-                val g = android.graphics.Color.green(pixel)
-                val b = android.graphics.Color.blue(pixel)
-                rValues.add(r)
-                gValues.add(g)
-                bValues.add(b)
-                sumR += r
-                sumG += g
-                sumB += b
-                count++
-            }
-        }
-
-        if (count == 0) return false
-
-        val meanR = sumR / count
-        val meanG = sumG / count
-        val meanB = sumB / count
-
-        var varSum = 0.0
-        for (i in 0 until count) {
-            val dr = rValues[i] - meanR
-            val dg = gValues[i] - meanG
-            val db = bValues[i] - meanB
-            varSum += (dr * dr + dg * dg + db * db) / 3.0
-        }
-
-        val variance = Math.sqrt(varSum / count).toInt()
-        return variance > effectiveThreshold
+        if (smaller <= 0L) return 0f
+        return (inter.toFloat() / smaller.toFloat()).coerceIn(0f, 1f)
     }
 }

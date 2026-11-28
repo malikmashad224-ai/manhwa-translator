@@ -28,6 +28,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
+import com.example.browser.BrowserWebViewHolder
 import com.example.R
 import com.example.data.SettingsRepository
 import com.example.inpainting.InpaintingManager
@@ -62,6 +63,7 @@ class FloatingOverlayService : Service() {
         const val ACTION_STOP = "com.example.service.ACTION_STOP"
         const val ACTION_FULL_TRANSLATE = "com.example.service.ACTION_FULL_TRANSLATE"
         const val ACTION_TOGGLE_AUTO = "com.example.service.ACTION_TOGGLE_AUTO"
+        const val ACTION_REGRANT = "com.example.service.ACTION_REGRANT"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
@@ -119,6 +121,7 @@ class FloatingOverlayService : Service() {
 
     @Volatile private var isProjectionAlive = false
     @Volatile private var isTranslating = false
+    @Volatile private var isDestroyed = false
     private var autoTranslateJob: Job? = null
     private var isAutoTranslating = false
 
@@ -128,6 +131,7 @@ class FloatingOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        isDestroyed = false
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         settingsRepository = SettingsRepository.getInstance(this)
         detector = DialogueBoxDetector()
@@ -139,13 +143,41 @@ class FloatingOverlayService : Service() {
         updateScreenMetrics()
         createNotificationChannel()
         startForegroundServiceNotification()
+
+        observeSettingsChanges()
+    }
+
+    private fun observeSettingsChanges() {
+        serviceScope.launch {
+            try {
+                settingsRepository.settings.collect { settings ->
+                    floatingBallView?.let { ball ->
+                        ball.updateSize(settings.floatingBallSizeDp)
+                        ball.updateAlpha(settings.floatingBallAlpha)
+                    }
+                }
+            } catch (e: CancellationException) {
+            } catch (e: Exception) {
+                Log.w(TAG, "observeSettingsChanges failed", e)
+            }
+        }
+    }
+
+    /**
+     * Only keep boxes whose translation really differs from the original.
+     * Boxes that failed to translate are left untouched on screen
+     * (so the original text is never erased without a replacement).
+     */
+    private fun List<DialogueBox>.onlyReallyTranslated(): List<DialogueBox> = filter {
+        it.translatedText.isNotBlank() &&
+            !it.translatedText.trim().equals(it.originalText.trim(), ignoreCase = true)
     }
 
     @Suppress("DEPRECATION")
     private fun updateScreenMetrics() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val windowMetrics = windowManager.currentWindowMetrics
-            val bounds = windowMetrics.bounds
+            // maximumWindowMetrics = the real display size, same as the screenshot
+            val bounds = windowManager.maximumWindowMetrics.bounds
             screenWidth = bounds.width()
             screenHeight = bounds.height()
             screenDensity = resources.configuration.densityDpi
@@ -188,10 +220,6 @@ class FloatingOverlayService : Service() {
 
                 showFloatingBall()
                 AnalyticsTracker.trackOverlayStarted()
-
-                if (resultCode == 0 && resultData == null && intent == null) {
-                    showBallToast("Reopen the app to grant screen-capture permission.")
-                }
             }
 
             ACTION_FULL_TRANSLATE -> triggerFullTranslate()
@@ -202,6 +230,7 @@ class FloatingOverlayService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isDestroyed = true
         instance = null
         autoTranslateJob?.cancel()
         serviceScope.cancel()
@@ -212,12 +241,9 @@ class FloatingOverlayService : Service() {
 
         floatingBallView?.let { view ->
             try {
-                if (view.isAttachedToWindow) {
-                    windowManager.removeView(view)
-                }
+                if (view.isAttachedToWindow) windowManager.removeView(view)
             } catch (e: Exception) {
                 Log.w(TAG, "ball remove", e)
-                AnalyticsTracker.trackError("onDestroy", e)
             }
             floatingBallView = null
         }
@@ -227,29 +253,29 @@ class FloatingOverlayService : Service() {
 
     fun translateBitmapFromExternal(bitmap: Bitmap) {
         val startTime = System.currentTimeMillis()
-        // Hide ball immediately so it doesn't show up during processing
         hideBallTemporarily()
         isTranslating = true
         serviceScope.launch {
             try {
-                // Small delay to make sure ball is fully removed
-                kotlinx.coroutines.delay(200)
+                delay(200)
                 val settings = settingsRepository.settings.value
                 val detected = withContext(Dispatchers.Default) {
                     detector.detectDialogueBoxes(bitmap, settings, null)
                 }
                 if (detected.isEmpty()) {
-                    if (!isDialogueOverlayVisible) {
-                        restoreBallIfHidden()
-                    }
+                    if (!isDialogueOverlayVisible) restoreBallIfHidden()
                     return@launch
                 }
                 val translated = withContext(Dispatchers.IO) {
                     translationManager.translateDialogues(detected, settings)
+                }.onlyReallyTranslated()
+
+                if (translated.isEmpty()) {
+                    if (!isDialogueOverlayVisible) restoreBallIfHidden()
+                    return@launch
                 }
-                val rects = translated.map { it.rect }
-                val modifiedBitmap = if (rects.isEmpty()) bitmap
-                    else inpaintingManager.inpaintMultiple(bitmap, rects)
+
+                val modifiedBitmap = applyMaskOrInpaint(bitmap, translated, settings)
                 showDialogueOverlay(translated, modifiedBitmap)
                 AnalyticsTracker.trackFeatureSuccess(
                     "translate_page",
@@ -259,9 +285,7 @@ class FloatingOverlayService : Service() {
             } catch (e: Exception) {
                 Log.e(TAG, "external translate failed", e)
                 AnalyticsTracker.trackError("translate_page", e)
-                if (!isDialogueOverlayVisible) {
-                    restoreBallIfHidden()
-                }
+                if (!isDialogueOverlayVisible) restoreBallIfHidden()
             } finally {
                 isTranslating = false
             }
@@ -273,31 +297,92 @@ class FloatingOverlayService : Service() {
         translateBitmapFromExternal(bitmap)
     }
 
+    fun translateFullPage(bitmap: Bitmap) {
+        val startTime = System.currentTimeMillis()
+        hideBallTemporarily()
+        isTranslating = true
+        updateNotification("Translating full page...")
+
+        serviceScope.launch {
+            try {
+                val settings = settingsRepository.settings.value
+                val detected = withContext(Dispatchers.Default) {
+                    detector.detectDialogueBoxes(bitmap, settings, null)
+                }
+
+                if (detected.isEmpty()) {
+                    showBallToast("No text detected on full page")
+                    bitmap.recycle()
+                    if (!isDialogueOverlayVisible) restoreBallIfHidden()
+                    return@launch
+                }
+
+                updateNotification("Translating ${detected.size} dialogues...")
+
+                val translated = withContext(Dispatchers.IO) {
+                    translationManager.translateDialogues(detected, settings)
+                }.onlyReallyTranslated()
+
+                if (translated.isEmpty()) {
+                    showBallToast("Nothing to translate on this page")
+                    try { bitmap.recycle() } catch (_: Exception) {}
+                    if (!isDialogueOverlayVisible) restoreBallIfHidden()
+                    return@launch
+                }
+
+                updateNotification("Inpainting...")
+
+                val modifiedBitmap = applyMaskOrInpaint(bitmap, translated, settings).also { inpainted ->
+                    if (inpainted !== bitmap) bitmap.recycle()
+                }
+
+                showDialogueOverlay(translated, modifiedBitmap, isFullPage = true)
+
+                AnalyticsTracker.trackFeatureSuccess(
+                    "translate_full_page",
+                    System.currentTimeMillis() - startTime,
+                    "${translated.size} dialogues"
+                )
+            } catch (e: CancellationException) {
+                try { bitmap.recycle() } catch (_: Exception) {}
+            } catch (e: Exception) {
+                Log.e(TAG, "translateFullPage failed", e)
+                AnalyticsTracker.trackError("translateFullPage", e)
+                showBallToast("Full page failed: ${e.message}")
+                try { bitmap.recycle() } catch (_: Exception) {}
+                if (!isDialogueOverlayVisible) restoreBallIfHidden()
+            } finally {
+                isTranslating = false
+            }
+        }
+    }
+
+    fun updateFullPageProgress(current: Int, total: Int) {
+        updateNotification("Capturing page $current/$total")
+    }
+
+    fun isCaptureAlive(): Boolean = isProjectionAlive
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun initMediaProjection(resultCode: Int, data: Intent) {
-        if (isProjectionAlive && mediaProjection != null) {
-            Log.d(TAG, "MediaProjection is already active, skipping re-init")
-            return
-        }
+        if (isProjectionAlive && mediaProjection != null) return
         try {
             startForegroundServiceNotification()
             releaseProjection()
 
             val projection = mediaProjectionManager?.getMediaProjection(resultCode, data)
-            if (projection == null) {
-                Log.e(TAG, "getMediaProjection returned null")
-                return
-            }
+            if (projection == null) return
             mediaProjection = projection
 
             val cb = object : MediaProjection.Callback() {
                 override fun onStop() {
-                    Log.w(TAG, "MediaProjection onStop — projection is now dead")
+                    Log.w(TAG, "MediaProjection onStop — projection dead")
                     isProjectionAlive = false
                     releaseProjection()
                     mainHandler.post {
-                        showBallToast("Screen capture stopped. Reopen the app to re-enable.")
+                        floatingBallView?.setCaptureActive(false)
+                        showBallToast("Screen capture stopped. Tap ball to reconnect.")
                         updateNotification("Screen capture unavailable")
                     }
                 }
@@ -306,150 +391,90 @@ class FloatingOverlayService : Service() {
             projection.registerCallback(cb, Handler(Looper.getMainLooper()))
 
             updateScreenMetrics()
-
-            val reader = ImageReader.newInstance(
-                screenWidth, screenHeight,
-                PixelFormat.RGBA_8888,
-                2
-            )
+            val reader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2)
             imageReader = reader
 
             virtualDisplay = projection.createVirtualDisplay(
-                "ManhwaScreenCapture",
-                screenWidth, screenHeight, screenDensity,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
-                null, null
+                "ManhwaScreenCapture", screenWidth, screenHeight, screenDensity,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, null
             )
 
-            // Safely nudge the VirtualDisplay size if needed without illegal lockCanvas
-            try {
-                virtualDisplay?.resize(screenWidth, screenHeight, screenDensity)
-            } catch (e: Exception) {
-                Log.w(TAG, "VirtualDisplay resize nudge failed", e)
-            }
+            try { virtualDisplay?.resize(screenWidth, screenHeight, screenDensity) } catch (_: Exception) {}
 
             isProjectionAlive = virtualDisplay != null && imageReader != null
-            Log.d(TAG, "MediaProjection ready: alive=$isProjectionAlive")
+            if (isProjectionAlive) {
+                mainHandler.post {
+                    floatingBallView?.setCaptureActive(true)
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "initMediaProjection failed", e)
-            AnalyticsTracker.trackError("initMediaProjection", e)
             isProjectionAlive = false
         }
     }
 
     private fun releaseProjection() {
-        try {
-            virtualDisplay?.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "vd release", e)
-            AnalyticsTracker.trackError("releaseProjection", e)
-        }
+        try { virtualDisplay?.release() } catch (_: Exception) {}
         virtualDisplay = null
-
-        try {
-            imageReader?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "ir close", e)
-            AnalyticsTracker.trackError("releaseProjection", e)
-        }
+        try { imageReader?.close() } catch (_: Exception) {}
         imageReader = null
-
         mediaProjectionCallback?.let {
-            try {
-                mediaProjection?.unregisterCallback(it)
-            } catch (e: Exception) {
-                Log.w(TAG, "cb unreg", e)
-                AnalyticsTracker.trackError("releaseProjection", e)
-            }
+            try { mediaProjection?.unregisterCallback(it) } catch (_: Exception) {}
         }
         mediaProjectionCallback = null
-
-        try {
-            mediaProjection?.stop()
-        } catch (e: Exception) {
-            Log.w(TAG, "mp stop", e)
-            AnalyticsTracker.trackError("releaseProjection", e)
-        }
+        try { mediaProjection?.stop() } catch (_: Exception) {}
         mediaProjection = null
         isProjectionAlive = false
     }
 
     private suspend fun captureScreen(): Bitmap? = withContext(Dispatchers.Default) {
-        // ---- Try MediaProjection first ----
         val mediaBitmap = captureViaMediaProjection()
         if (mediaBitmap != null) return@withContext mediaBitmap
-
-        // ---- Fallback: Try again after a short delay ----
-        Log.w(TAG, "MediaProjection capture failed, retrying after 300ms...")
         delay(300)
-        val retryBitmap = captureViaMediaProjection()
-        if (retryBitmap != null) return@withContext retryBitmap
-
-        Log.e(TAG, "captureScreen: all attempts failed")
+        val retry = captureViaMediaProjection()
+        if (retry != null) return@withContext retry
         null
     }
 
     private suspend fun captureViaMediaProjection(): Bitmap? = withContext(Dispatchers.Default) {
         val reader = imageReader
-        if (reader == null || !isProjectionAlive) {
-            Log.w(TAG, "captureViaMediaProjection: imageReader null or projection dead")
-            return@withContext null
-        }
+        if (reader == null || !isProjectionAlive) return@withContext null
 
         val deadline = System.currentTimeMillis() + FRAME_WAIT_TIMEOUT_MS
         var image: android.media.Image? = null
+        try { image = reader.acquireLatestImage() } catch (_: Exception) {}
 
-        // Try to acquire the latest available image immediately
-        try {
-            image = reader.acquireLatestImage()
-        } catch (e: Exception) {
-            AnalyticsTracker.trackError("captureViaMediaProjection", e)
-        }
-
-        // If no frame is immediately available, wait up to deadline for one to arrive
         if (image == null) {
             while (System.currentTimeMillis() < deadline) {
-                image = try {
-                    reader.acquireLatestImage()
-                } catch (e: Exception) {
-                    Log.e(TAG, "acquireLatestImage threw", e)
-                    AnalyticsTracker.trackError("captureViaMediaProjection", e)
-                    null
-                }
+                image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
                 if (image != null) break
                 Thread.sleep(50)
             }
         }
 
-        if (image == null) {
-            Log.w(TAG, "captureViaMediaProjection: no frame within timeout")
-            return@withContext null
-        }
+        if (image == null) return@withContext null
 
         var bitmap: Bitmap? = null
         try {
-            val planes = image.planes
-            val buffer = planes[0].buffer
-            val pixelStride = planes[0].pixelStride
-            val rowStride = planes[0].rowStride
-            val rowPadding = rowStride - pixelStride * screenWidth
+            // Use the image's OWN size so the bitmap always matches the real frame
+            val w = image.width
+            val h = image.height
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowPadding = plane.rowStride - pixelStride * w
 
             val padded = Bitmap.createBitmap(
-                screenWidth + rowPadding / pixelStride,
-                screenHeight,
-                Bitmap.Config.ARGB_8888
+                w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888
             )
             padded.copyPixelsFromBuffer(buffer)
 
             bitmap = if (rowPadding > 0) {
-                val cropped = Bitmap.createBitmap(padded, 0, 0, screenWidth, screenHeight)
+                val cropped = Bitmap.createBitmap(padded, 0, 0, w, h)
                 padded.recycle()
                 cropped
             } else padded
         } catch (e: Exception) {
-            Log.e(TAG, "captureViaMediaProjection copy failed", e)
-            AnalyticsTracker.trackError("captureViaMediaProjection", e)
             bitmap?.recycle()
             bitmap = null
         } finally {
@@ -464,47 +489,28 @@ class FloatingOverlayService : Service() {
             small = Bitmap.createScaledBitmap(bitmap, 16, 16, true)
             val pixels = IntArray(16 * 16)
             small.getPixels(pixels, 0, 16, 0, 0, 16, 16)
-
             var sum = 0L
             for (p in pixels) {
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                sum += (r * 299 + g * 587 + b * 114) / 1000
+                sum += (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
             }
             val avg = sum / 256
-
             var hash = 0L
             for (i in 0 until 64) {
                 val p = pixels[i]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val brightness = (r * 299 + g * 587 + b * 114) / 1000
-                if (brightness > avg) {
-                    hash = hash or (1L shl i)
-                }
+                val brightness = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+                if (brightness > avg) hash = hash or (1L shl i)
             }
             hash
         } catch (e: Exception) {
-            Log.w(TAG, "computeFingerprint failed", e)
-            AnalyticsTracker.trackError("computeFingerprint", e)
             System.nanoTime()
         } finally {
-            try {
-                small?.recycle()
-            } catch (_: Exception) {
-            }
+            try { small?.recycle() } catch (_: Exception) {}
         }
     }
 
-    private fun hammingDistance(a: Long, b: Long): Int = java.lang.Long.bitCount(a xor b)
-
     private fun isSameScreenAsLastTranslated(fingerprint: Long): Boolean {
         val last = lastTranslatedFingerprint ?: return false
-        val dist = hammingDistance(last, fingerprint)
-        Log.d(TAG, "Fingerprint dist=$dist (threshold=$FINGERPRINT_SIMILARITY_THRESHOLD)")
-        return dist <= FINGERPRINT_SIMILARITY_THRESHOLD
+        return java.lang.Long.bitCount(last xor fingerprint) <= FINGERPRINT_SIMILARITY_THRESHOLD
     }
 
     private fun showFloatingBall() {
@@ -514,48 +520,51 @@ class FloatingOverlayService : Service() {
         val ball = FloatingBallView(
             context = this,
             windowManager = windowManager,
-            onBallClick = { toggleFloatingMenu() },
+            onBallClick = {
+                if (!isProjectionAlive) {
+                    showBallToast("Restarting screen capture...")
+                    val restartIntent = Intent(this, MainActivity::class.java).apply {
+                        action = ACTION_REGRANT
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    }
+                    startActivity(restartIntent)
+                } else {
+                    toggleFloatingMenu()
+                }
+            },
             onPositionChanged = { x, y -> settingsRepository.setFloatingBallPosition(x, y) }
         )
-        ball.layoutParams.x = s.floatingBallX
-        ball.layoutParams.y = s.floatingBallY
-        ball.alpha = s.floatingBallAlpha
+        ball.wmLayoutParams.x = s.floatingBallX
+        ball.wmLayoutParams.y = s.floatingBallY
+        ball.updateSize(s.floatingBallSizeDp)
+        ball.updateAlpha(s.floatingBallAlpha)
+        ball.setCaptureActive(isProjectionAlive)
 
         try {
-            windowManager.addView(ball, ball.layoutParams)
+            windowManager.addView(ball, ball.wmLayoutParams)
             floatingBallView = ball
         } catch (e: Exception) {
             Log.e(TAG, "addView ball failed", e)
-            AnalyticsTracker.trackError("showFloatingBall", e)
         }
     }
 
     private fun hideBallTemporarily() {
         floatingBallView?.let { view ->
             try {
-                if (view.isAttachedToWindow) {
-                    windowManager.removeView(view)
-                }
+                if (view.isAttachedToWindow) windowManager.removeView(view)
             } catch (e: Exception) {
                 Log.w(TAG, "ball hide failed", e)
-                AnalyticsTracker.trackError("hideBallTemporarily", e)
             }
             floatingBallView = null
         }
     }
 
     private fun restoreBallIfHidden() {
-        if (floatingBallView == null) {
-            showFloatingBall()
-        }
+        if (!isDestroyed && floatingBallView == null) showFloatingBall()
     }
 
     private fun toggleFloatingMenu() {
-        if (floatingMenuView != null) {
-            removeFloatingMenu()
-            return
-        }
-
+        if (floatingMenuView != null) { removeFloatingMenu(); return }
         val ball = floatingBallView ?: return
         updateScreenMetrics()
 
@@ -567,89 +576,52 @@ class FloatingOverlayService : Service() {
             onDismiss = { removeFloatingMenu() }
         )
         menu.setAutoTranslateState(isAutoTranslating)
-        menu.positionNear(ball.layoutParams.x, ball.layoutParams.y, screenWidth, screenHeight)
+        menu.positionNear(ball.wmLayoutParams.x, ball.wmLayoutParams.y, screenWidth, screenHeight)
 
         try {
             windowManager.addView(menu, menu.layoutParams)
             floatingMenuView = menu
         } catch (e: Exception) {
             Log.e(TAG, "addView menu failed", e)
-            AnalyticsTracker.trackError("toggleFloatingMenu", e)
         }
     }
 
     private fun removeFloatingMenu() {
         floatingMenuView?.let { view ->
-            try {
-                if (view.isAttachedToWindow) {
-                    windowManager.removeView(view)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "menu remove failed", e)
-                AnalyticsTracker.trackError("removeFloatingMenu", e)
-            }
+            try { if (view.isAttachedToWindow) windowManager.removeView(view) } catch (_: Exception) {}
             floatingMenuView = null
         }
     }
 
-    /**
-     * Manual "Translate Full Screen" — dedup skip karega (force translate).
-     * Public so it can be called from the browser's "Translate Page" button.
-     */
     fun triggerFullTranslate() {
-        val startTime = System.currentTimeMillis()
-        // Step 1: Remove menu FIRST
         removeFloatingMenu()
 
         if (!isProjectionAlive) {
-            AnalyticsTracker.trackFeatureFail("full_translate", "projection_dead")
             showBallToast("Screen capture not ready.")
             return
         }
         if (isTranslating) return
         isTranslating = true
 
-        // Step 2: Hide the ball
         hideBallTemporarily()
         updateNotification("Translating full screen...")
 
         serviceScope.launch {
             try {
-                // Step 3: Wait for UI to actually disappear from screen
-                kotlinx.coroutines.delay(500)
-
-                // Step 4: Capture (screen is now clean)
+                delay(500)
                 val bitmap = captureScreen()
                 if (bitmap == null) {
-                    AnalyticsTracker.trackFeatureFail("screen_capture", "no_frame")
                     showBallToast("Capture failed.")
                     return@launch
                 }
-                AnalyticsTracker.trackFeatureSuccess(
-                    "screen_capture", 
-                    System.currentTimeMillis() - startTime,
-                    "${bitmap.width}x${bitmap.height}"
-                )
                 processAndDisplayTranslation(bitmap, null, forceTranslate = true)
-                AnalyticsTracker.trackFeatureSuccess(
-                    "full_translate",
-                    System.currentTimeMillis() - startTime
-                )
                 updateNotification("Translated screen")
             } catch (e: CancellationException) {
-                // Ignore
             } catch (e: Exception) {
-                AnalyticsTracker.trackFeatureFail(
-                    "full_translate",
-                    e.message ?: "unknown",
-                    System.currentTimeMillis() - startTime
-                )
                 showBallToast("Translate error")
             } finally {
                 isTranslating = false
-                if (!isDialogueOverlayVisible) {
-                    restoreBallIfHidden()
-                }
+                if (!isDialogueOverlayVisible) restoreBallIfHidden()
             }
         }
     }
@@ -657,13 +629,7 @@ class FloatingOverlayService : Service() {
     private fun triggerAreaSelect() {
         removeFloatingMenu()
         if (areaSelectionView != null) return
-
-        if (!isProjectionAlive) {
-            showBallToast("Screen capture not ready. Reopen the app.")
-            return
-        }
-
-        // Hide ball while user selects area
+        if (!isProjectionAlive) { showBallToast("Screen capture not ready."); return }
         hideBallTemporarily()
 
         val areaView = AreaSelectionOverlayView(
@@ -675,55 +641,31 @@ class FloatingOverlayService : Service() {
 
                 serviceScope.launch {
                     try {
-                        // Wait for area selection view to disappear
-                        kotlinx.coroutines.delay(500)
-
+                        delay(500)
                         val bitmap = captureScreen()
-                        if (bitmap == null) {
-                            showBallToast("Capture failed. Try scrolling first.")
-                        } else {
-                            val translated = processAndDisplayTranslation(bitmap, rect, forceTranslate = true)
-                            AnalyticsTracker.trackAreaTranslate(translated.size)
-                        }
+                        if (bitmap == null) showBallToast("Capture failed.")
+                        else processAndDisplayTranslation(bitmap, rect, forceTranslate = true)
                     } catch (e: CancellationException) {
-                        // Ignore
                     } catch (e: Exception) {
-                        Log.e(TAG, "area translate failed", e)
-                        AnalyticsTracker.trackError("triggerAreaSelect", e)
                         showBallToast("Translate error: ${e.message}")
                     } finally {
                         isTranslating = false
-                        if (!isDialogueOverlayVisible) {
-                            restoreBallIfHidden()
-                        }
+                        if (!isDialogueOverlayVisible) restoreBallIfHidden()
                     }
                 }
             },
-            onDismiss = {
-                removeAreaSelect()
-                restoreBallIfHidden()
-            }
+            onDismiss = { removeAreaSelect(); restoreBallIfHidden() }
         )
 
         try {
             windowManager.addView(areaView, areaView.layoutParams)
             areaSelectionView = areaView
-        } catch (e: Exception) {
-            Log.e(TAG, "addView area failed", e)
-            restoreBallIfHidden()
-        }
+        } catch (e: Exception) { restoreBallIfHidden() }
     }
 
     private fun removeAreaSelect() {
         areaSelectionView?.let { view ->
-            try {
-                if (view.isAttachedToWindow) {
-                    windowManager.removeView(view)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "area remove failed", e)
-                AnalyticsTracker.trackError("removeAreaSelect", e)
-            }
+            try { if (view.isAttachedToWindow) windowManager.removeView(view) } catch (_: Exception) {}
             areaSelectionView = null
         }
     }
@@ -731,88 +673,97 @@ class FloatingOverlayService : Service() {
     private fun setAutoTranslate(enabled: Boolean) {
         isAutoTranslating = enabled
         settingsRepository.setAutoTranslate(enabled)
-        AnalyticsTracker.trackAutoTranslateToggle(enabled)
         updateNotification(if (enabled) "Auto-Translate Active" else "Ready to translate")
         floatingMenuView?.setAutoTranslateState(enabled)
 
         autoTranslateJob?.cancel()
-        if (!enabled) {
-            lastTranslatedFingerprint = null
-            return
-        }
-
-        if (!isProjectionAlive) {
-            showBallToast("Screen capture not ready. Reopen the app.")
-            isAutoTranslating = false
-            return
-        }
+        if (!enabled) { lastTranslatedFingerprint = null; return }
+        if (!isProjectionAlive) { showBallToast("Screen capture not ready."); isAutoTranslating = false; return }
 
         val delayMs = settingsRepository.settings.value.autoTranslateDelayMs
         autoTranslateJob = serviceScope.launch {
+            var consecutiveFailures = 0
+            val maxFailures = 5
             while (isActive) {
                 try {
                     delay(delayMs)
-                    if (isTranslating) continue
-                    if (isDialogueOverlayVisible) continue
+                    if (isTranslating || isDialogueOverlayVisible) continue
                     isTranslating = true
                     try {
-                        // Hide ball before capture so it doesn't appear in screenshot
-                        if (!isDialogueOverlayVisible) {
-                            hideBallTemporarily()
-                        }
-                        // Wait for UI to actually disappear from the screen
-                        kotlinx.coroutines.delay(500)
-                        val bitmap = captureScreen() ?: continue
-
-                        val fp = withContext(Dispatchers.Default) {
-                            computeFingerprint(bitmap)
-                        }
-                        if (isSameScreenAsLastTranslated(fp)) {
-                            Log.d(TAG, "Auto: same screen, skipping translation")
+                        if (!isDialogueOverlayVisible) hideBallTemporarily()
+                        delay(500)
+                        val bitmap = captureScreen()
+                        if (bitmap == null) {
+                            consecutiveFailures++
+                            if (consecutiveFailures >= maxFailures) {
+                                showBallToast("Auto-translate stopped: capture failing")
+                                isAutoTranslating = false
+                                settingsRepository.setAutoTranslate(false)
+                                floatingMenuView?.setAutoTranslateState(false)
+                                break
+                            }
                             continue
                         }
-
+                        consecutiveFailures = 0
+                        val fp = withContext(Dispatchers.Default) { computeFingerprint(bitmap) }
+                        // if (isSameScreenAsLastTranslated(fp)) continue
                         processAndDisplayTranslation(bitmap, null, forceTranslate = false)
                         lastTranslatedFingerprint = fp
                     } finally {
                         isTranslating = false
-                        if (!isDialogueOverlayVisible) {
-                            restoreBallIfHidden()
-                        }
+                        if (!isDialogueOverlayVisible) restoreBallIfHidden()
                     }
-                } catch (e: CancellationException) {
-                    break
-                } catch (e: Exception) {
-                    Log.e(TAG, "auto translate iteration failed", e)
-                    AnalyticsTracker.trackError("setAutoTranslate", e)
+                } catch (e: CancellationException) { break }
+                catch (e: Exception) {
+                    consecutiveFailures++
+                    if (consecutiveFailures >= maxFailures) {
+                        isAutoTranslating = false
+                        settingsRepository.setAutoTranslate(false)
+                        break
+                    }
                 }
             }
         }
     }
 
+    /** Screen-space bounds of the in-app browser's WebView, or null if it is not visible. */
+    private fun webViewCropRect(): Rect? {
+        return try {
+            val wv = BrowserWebViewHolder.peek() ?: return null
+            if (!wv.isAttachedToWindow || !wv.isShown) return null
+            val loc = IntArray(2)
+            wv.getLocationOnScreen(loc)
+            val r = Rect(
+                loc[0].coerceIn(0, screenWidth),
+                loc[1].coerceIn(0, screenHeight),
+                (loc[0] + wv.width).coerceIn(0, screenWidth),
+                (loc[1] + wv.height).coerceIn(0, screenHeight)
+            )
+            if (r.width() > 100 && r.height() > 100) r else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private suspend fun processAndDisplayTranslation(
-        bitmap: Bitmap,
-        cropRect: Rect?,
-        forceTranslate: Boolean
+        bitmap: Bitmap, cropRect: Rect?, forceTranslate: Boolean
     ): List<DialogueBox> {
         val settings = settingsRepository.settings.value
-
+        // If the in-app browser is on screen, only scan the page area
+        // (skips tabs, address bar, bottom bar and floating buttons).
+        val effectiveCrop = cropRect ?: webViewCropRect()
         val detected = withContext(Dispatchers.Default) {
-            detector.detectDialogueBoxes(bitmap, settings, cropRect)
+            detector.detectDialogueBoxes(bitmap, settings, effectiveCrop)
         }
-        Log.d(TAG, "Detected ${detected.size} boxes")
-        if (detected.isEmpty()) {
-            return emptyList()
-        }
+        if (detected.isEmpty()) return emptyList()
 
         val translated = withContext(Dispatchers.IO) {
             translationManager.translateDialogues(detected, settings)
-        }
-        Log.d(TAG, "Translated ${translated.size} boxes")
+        }.onlyReallyTranslated()
 
-        val rects = translated.map { it.rect }
-        val modifiedBitmap = if (rects.isEmpty()) bitmap
-            else inpaintingManager.inpaintMultiple(bitmap, rects)
+        if (translated.isEmpty()) return emptyList()
+
+        val modifiedBitmap = applyMaskOrInpaint(bitmap, translated, settings)
 
         showDialogueOverlay(translated, modifiedBitmap)
 
@@ -821,25 +772,32 @@ class FloatingOverlayService : Service() {
                 computeFingerprint(bitmap)
             }
         }
-
         vibrateBriefly()
         return translated
     }
 
-    private fun showDialogueOverlay(dialogues: List<DialogueBox>, modifiedBitmap: Bitmap? = null) {
+    private fun showDialogueOverlay(
+        dialogues: List<DialogueBox>,
+        modifiedBitmap: Bitmap? = null,
+        isFullPage: Boolean = false
+    ) {
         hideBallTemporarily()
         isDialogueOverlayVisible = true
 
         if (dialogueOverlayView != null) {
-            dialogueOverlayView?.updateDialogues(dialogues, modifiedBitmap)
-            floatingBallView?.visibility = android.view.View.GONE
-            return
+            try {
+                if (dialogueOverlayView!!.isAttachedToWindow) windowManager.removeView(dialogueOverlayView)
+            } catch (_: Exception) {}
+            dialogueOverlayView = null
         }
+
         val overlay = DialogueOverlayView(
             context = this,
             dialogues = dialogues,
             onDismiss = { removeDialogueOverlay() },
-            backgroundBitmap = modifiedBitmap
+            backgroundBitmap = modifiedBitmap,
+            isFullPage = isFullPage,
+            targetLanguageCode = settingsRepository.settings.value.targetLanguage.code
         )
         try {
             windowManager.addView(overlay, overlay.layoutParams)
@@ -847,7 +805,6 @@ class FloatingOverlayService : Service() {
             floatingBallView?.visibility = android.view.View.GONE
         } catch (e: Exception) {
             Log.e(TAG, "addView overlay failed", e)
-            AnalyticsTracker.trackError("showDialogueOverlay", e)
             isDialogueOverlayVisible = false
             restoreBallIfHidden()
         }
@@ -855,34 +812,21 @@ class FloatingOverlayService : Service() {
 
     private fun removeDialogueOverlay() {
         dialogueOverlayView?.let { view ->
-            try {
-                if (view.isAttachedToWindow) {
-                    windowManager.removeView(view)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "overlay remove failed", e)
-                AnalyticsTracker.trackError("removeDialogueOverlay", e)
-            }
+            try { if (view.isAttachedToWindow) windowManager.removeView(view) } catch (_: Exception) {}
             dialogueOverlayView = null
         }
         floatingBallView?.visibility = android.view.View.VISIBLE
         isDialogueOverlayVisible = false
 
         mainHandler.postDelayed({
-            if (!isDialogueOverlayVisible) {
-                restoreBallIfHidden()
-            }
+            if (!isDestroyed && !isDialogueOverlayVisible) restoreBallIfHidden()
         }, POST_OVERLAY_SETTLE_MS)
     }
 
     private fun startForegroundServiceNotification() {
         val notification = buildNotification("Manhwa Translator Active", isAutoTranslating)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -903,9 +847,7 @@ class FloatingOverlayService : Service() {
             this, 1, translateIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopIntent = Intent(this, FloatingOverlayService::class.java).apply {
-            action = ACTION_STOP
-        }
+        val stopIntent = Intent(this, FloatingOverlayService::class.java).apply { action = ACTION_STOP }
         val pendingStop = PendingIntent.getService(
             this, 2, stopIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -940,11 +882,9 @@ class FloatingOverlayService : Service() {
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Manhwa Floating Translator",
-                NotificationManager.IMPORTANCE_LOW
+                CHANNEL_ID, "Manhwa Floating Translator", NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Foreground service notification for floating translator overlay"
+                description = "Foreground service notification"
                 setShowBadge(false)
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
@@ -955,26 +895,33 @@ class FloatingOverlayService : Service() {
         try {
             val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator?.vibrate(
-                    VibrationEffect.createOneShot(30, VibrationEffect.DEFAULT_AMPLITUDE)
-                )
+                vibrator?.vibrate(VibrationEffect.createOneShot(30, VibrationEffect.DEFAULT_AMPLITUDE))
             } else {
-                @Suppress("DEPRECATION")
-                vibrator?.vibrate(30)
+                @Suppress("DEPRECATION") vibrator?.vibrate(30)
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "vibrate failed", e)
-            AnalyticsTracker.trackError("vibrateBriefly", e)
+        } catch (_: Exception) {}
+    }
+
+    private fun applyMaskOrInpaint(bitmap: Bitmap, translated: List<DialogueBox>, settings: com.example.model.UserSettings): Bitmap {
+        val rects = translated.map { it.rect }
+        if (rects.isEmpty()) return bitmap
+        return if (settings.maskOriginalText) {
+            inpaintingManager.inpaintMultiple(bitmap, rects)
+        } else {
+            val output = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+            val canvas = android.graphics.Canvas(output)
+            val paint = android.graphics.Paint()
+            for (d in translated) {
+                paint.color = d.backgroundColor
+                canvas.drawRect(d.rect, paint)
+            }
+            output
         }
     }
 
     private fun showBallToast(msg: String) {
-        Log.w(TAG, "user-visible: $msg")
         mainHandler.post {
-            try {
-                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
-            } catch (_: Exception) {
-            }
+            try { Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show() } catch (_: Exception) {}
         }
     }
 }

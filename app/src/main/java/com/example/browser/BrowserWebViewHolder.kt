@@ -51,7 +51,16 @@ object BrowserWebViewHolder {
         return newWv
     }
 
-    fun peek(): WebView? = webView
+    /** The WebView currently shown by SearchBrowserScreen (it creates its own WebView). */
+    @SuppressLint("StaticFieldLeak")
+    @Volatile
+    private var active: WebView? = null
+
+    fun register(wv: WebView?) {
+        active = wv
+    }
+
+    fun peek(): WebView? = webView ?: active
 
     fun destroyPermanently() {
         webView?.let { wv ->

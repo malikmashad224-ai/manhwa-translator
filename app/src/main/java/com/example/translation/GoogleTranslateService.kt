@@ -1,13 +1,15 @@
 package com.example.translation
 
+import android.util.Log
 import com.example.model.Language
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class GoogleTranslateService(
@@ -16,6 +18,10 @@ class GoogleTranslateService(
         .readTimeout(6, TimeUnit.SECONDS)
         .build()
 ) : TranslationService {
+
+    companion object {
+        private const val TAG = "GoogleTranslateService"
+    }
 
     override suspend fun translate(
         text: String,
@@ -27,59 +33,82 @@ class GoogleTranslateService(
         val srcCode = if (sourceLang == Language.AUTO) "auto" else sourceLang.code
         val tgtCode = targetLang.code
 
-        try {
-            val encodedText = URLEncoder.encode(text, "UTF-8")
-            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$srcCode&tl=$tgtCode&dt=t&q=$encodedText"
+        tryPrimary(text, srcCode, tgtCode)?.let { return@withContext Result.success(it) }
+        tryFallback(text, srcCode, tgtCode)?.let { return@withContext Result.success(it) }
+
+        Result.success(text)
+    }
+
+    private fun tryPrimary(text: String, srcCode: String, tgtCode: String): String? {
+        return try {
+            val url = "https://translate.googleapis.com/translate_a/single"
+                .toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("client", "gtx")
+                .addQueryParameter("sl", srcCode)
+                .addQueryParameter("tl", tgtCode)
+                .addQueryParameter("dt", "t")
+                .addQueryParameter("q", text)
+                .build()
 
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", "Mozilla/5.0 (Android; Mobile)")
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (response.isSuccessful) {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "Primary HTTP ${response.code}")
+                    return null
+                }
                 val body = response.body?.string().orEmpty()
                 val jsonArray = JSONArray(body)
-                val sentences = jsonArray.optJSONArray(0)
-                if (sentences != null && sentences.length() > 0) {
-                    val sb = StringBuilder()
-                    for (i in 0 until sentences.length()) {
-                        val part = sentences.optJSONArray(i)
-                        if (part != null) {
-                            val trans = part.optString(0, "")
-                            sb.append(trans)
-                        }
-                    }
-                    val finalResult = sb.toString().trim()
-                    if (finalResult.isNotEmpty()) {
-                        return@withContext Result.success(finalResult)
-                    }
+                val sentences = jsonArray.optJSONArray(0) ?: return null
+                if (sentences.length() == 0) return null
+
+                val sb = StringBuilder()
+                for (i in 0 until sentences.length()) {
+                    val part = sentences.optJSONArray(i) ?: continue
+                    sb.append(part.optString(0, ""))
                 }
+                sb.toString().trim().ifEmpty { null }
             }
-        } catch (_: Exception) {
-            // Try fallback
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Primary translation failed", e)
+            null
         }
+    }
 
-        // Fallback: MyMemory API
-        try {
-            val encodedText = URLEncoder.encode(text, "UTF-8")
+    private fun tryFallback(text: String, srcCode: String, tgtCode: String): String? {
+        return try {
             val pair = "${if (srcCode == "auto") "en" else srcCode}|$tgtCode"
-            val fallbackUrl = "https://api.mymemory.translated.net/get?q=$encodedText&langpair=$pair"
+            val url = "https://api.mymemory.translated.net/get"
+                .toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("q", text)
+                .addQueryParameter("langpair", pair)
+                .build()
 
-            val request = Request.Builder().url(fallbackUrl).build()
-            val response = client.newCall(request).execute()
-            if (response.isSuccessful) {
+            val request = Request.Builder().url(url).build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "Fallback HTTP ${response.code}")
+                    return null
+                }
                 val body = response.body?.string().orEmpty()
                 val json = JSONObject(body)
-                val match = json.optJSONObject("responseData")?.optString("translatedText")
-                if (!match.isNullOrBlank()) {
-                    return@withContext Result.success(match)
-                }
+                json.optJSONObject("responseData")
+                    ?.optString("translatedText")
+                    ?.takeIf { it.isNotBlank() }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            return@withContext Result.failure(e)
+            Log.w(TAG, "Fallback translation failed", e)
+            null
         }
-
-        Result.success(text)
     }
 }

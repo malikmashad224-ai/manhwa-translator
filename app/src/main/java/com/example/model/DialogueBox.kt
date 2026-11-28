@@ -21,6 +21,7 @@ data class DialogueBox(
 ) {
     val isDarkBackground: Boolean
         get() {
+            if (Color.alpha(backgroundColor) == 0) return false
             val r = Color.red(backgroundColor)
             val g = Color.green(backgroundColor)
             val b = Color.blue(backgroundColor)
@@ -30,9 +31,7 @@ data class DialogueBox(
 
     val effectiveTextColor: Int
         get() {
-            if (textColor != Color.TRANSPARENT) {
-                return textColor
-            }
+            if (Color.alpha(backgroundColor) == 0) return Color.BLACK
             return if (isDarkBackground) Color.WHITE else Color.BLACK
         }
 }

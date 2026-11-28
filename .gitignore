@@ -1,0 +1,9 @@
+/build/
+.gradle/
+.idea/
+.build-outputs/
+*.iml
+local.properties
+.DS_Store
+debug.keystore
+debug.keystore.base64

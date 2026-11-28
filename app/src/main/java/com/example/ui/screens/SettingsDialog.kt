@@ -1,6 +1,14 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -65,6 +74,30 @@ fun SettingsDialog(
     var upscaleSmall by remember { mutableStateOf(currentSettings.upscaleSmallText) }
     var adBlockMode by remember { mutableStateOf(currentSettings.adBlockMode) }
 
+    // Task 4: Smooth Slider Animations
+    val animatedBallSize by animateFloatAsState(
+        targetValue = ballSize.toFloat(),
+        animationSpec = tween(durationMillis = 150),
+        label = "ballSizeAnimation"
+    )
+    val animatedBallAlpha by animateFloatAsState(
+        targetValue = ballAlpha,
+        animationSpec = tween(durationMillis = 150),
+        label = "ballAlphaAnimation"
+    )
+
+    // Task 4: Smooth Toggle / Switch Color Animations
+    val maskThumbColor by animateColorAsState(
+        targetValue = if (maskOriginal) MangaPrimary else MangaTextSecondary,
+        animationSpec = tween(durationMillis = 200),
+        label = "maskColorAnimation"
+    )
+    val contrastThumbColor by animateColorAsState(
+        targetValue = if (enhanceContrast) MangaPrimary else MangaTextSecondary,
+        animationSpec = tween(durationMillis = 200),
+        label = "contrastColorAnimation"
+    )
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -87,20 +120,35 @@ fun SettingsDialog(
                 Text("Translation Engine", color = MangaTextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MangaSurfaceVariant),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { provider = "Google" }
+                                .padding(4.dp)
+                        ) {
                             RadioButton(
-                                selected = provider == "Google",
+                                selected = provider.equals("Google", ignoreCase = true),
                                 onClick = { provider = "Google" },
                                 colors = RadioButtonDefaults.colors(selectedColor = MangaPrimary)
                             )
                             Text("Google Translate (Free & Fast)", color = MangaTextPrimary, fontSize = 14.sp)
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { provider = "Gemini" }
+                                .padding(4.dp)
+                        ) {
                             RadioButton(
-                                selected = provider == "Gemini",
+                                selected = provider.equals("Gemini", ignoreCase = true),
                                 onClick = { provider = "Gemini" },
                                 colors = RadioButtonDefaults.colors(selectedColor = MangaPrimary)
                             )
@@ -109,7 +157,7 @@ fun SettingsDialog(
                     }
                 }
 
-                if (provider == "Gemini") {
+                if (provider.equals("Gemini", ignoreCase = true)) {
                     OutlinedTextField(
                         value = apiKey,
                         onValueChange = { apiKey = it },
@@ -174,7 +222,7 @@ fun SettingsDialog(
                     Switch(
                         checked = maskOriginal,
                         onCheckedChange = { maskOriginal = it },
-                        colors = SwitchDefaults.colors(checkedThumbColor = MangaPrimary)
+                        colors = SwitchDefaults.colors(checkedThumbColor = maskThumbColor)
                     )
                 }
 
@@ -190,7 +238,7 @@ fun SettingsDialog(
                     Switch(
                         checked = enhanceContrast,
                         onCheckedChange = { enhanceContrast = it },
-                        colors = SwitchDefaults.colors(checkedThumbColor = MangaPrimary)
+                        colors = SwitchDefaults.colors(checkedThumbColor = contrastThumbColor)
                     )
                 }
 
@@ -201,16 +249,28 @@ fun SettingsDialog(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("Balanced", "Aggressive", "Off").forEach { mode ->
                         val isSelected = adBlockMode.equals(mode, ignoreCase = true)
-                        Button(
-                            onClick = { 
-                                adBlockMode = mode.lowercase()
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isSelected) MangaPrimary else MangaSurfaceVariant
-                            ),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(mode, fontSize = 11.sp, color = if (isSelected) Color.White else MangaTextPrimary)
+                        
+                        // Task 4: Animated Content / Crossfade effect for AdBlock selection
+                        AnimatedContent(
+                            targetState = isSelected,
+                            transitionSpec = { fadeIn(animationSpec = tween(200)) togetherWith fadeOut(animationSpec = tween(200)) },
+                            modifier = Modifier.weight(1f),
+                            label = "adBlockAnimation"
+                        ) { selected ->
+                            Button(
+                                onClick = { adBlockMode = mode.lowercase() },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (selected) MangaPrimary else MangaSurfaceVariant
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    mode,
+                                    fontSize = 11.sp,
+                                    color = if (selected) Color.White else MangaTextPrimary,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
                         }
                     }
                 }
