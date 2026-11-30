@@ -7,3 +7,6 @@ local.properties
 .DS_Store
 debug.keystore
 debug.keystore.base64
+gradle.properties
+google-services.json
+app/google-services.json
