@@ -39,6 +39,7 @@ object BrowserWebViewHolder {
             settings.databaseEnabled = true
             settings.loadWithOverviewMode = true
             settings.useWideViewPort = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             settings.cacheMode = WebSettings.LOAD_DEFAULT
 
             // Removing "; wv" improves compatibility with Google sign-in inside WebView

@@ -3,6 +3,8 @@ package com.example.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -72,6 +74,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -106,9 +109,12 @@ import com.example.ui.theme.MangaTextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 import java.util.UUID
+import kotlin.coroutines.resume
 import kotlin.math.min
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -274,8 +280,11 @@ fun SearchBrowserScreen(
     }
 
     LaunchedEffect(settings.adBlockMode) {
+        if (isLoading) return@LaunchedEffect
         val wv = webViewRef.value ?: return@LaunchedEffect
-        ReaderModeInjector.applyAdBlockMode(wv, settings.adBlockMode)
+        wv.post {
+            ReaderModeInjector.applyAdBlockMode(wv, settings.adBlockMode)
+        }
     }
 
     fun checkAutofillForUrl(url: String?) {
@@ -332,60 +341,70 @@ fun SearchBrowserScreen(
 
     /**
      * Captures the ENTIRE web page by scrolling and stitching.
-     * OOM-safe: single reusable chunk bitmap. Max 15,000px.
+     * Runs stitching off the main thread, guards concurrent scans, and aborts after 5s timeout.
      */
     fun captureFullPage(
         webView: WebView,
         onProgress: (Int, Int) -> Unit,
         onComplete: (Bitmap?) -> Unit
     ) {
-        if (isCapturingFullPage) return
+        if (isCapturingFullPage || com.example.service.FloatingOverlayService.instance?.isScanInProgress() == true) {
+            return
+        }
         isCapturingFullPage = true
 
         val MAX_HEIGHT_PX = 15000
         val viewportHeight = webView.height.coerceAtLeast(1)
         val viewportWidth = webView.width.coerceAtLeast(1)
+        val originalScrollY = webView.scrollY
 
-        webView.evaluateJavascript(
-            """
-            (function() {
-                var d = window.devicePixelRatio || 1;
-                var h = Math.max(
-                    document.body.scrollHeight,
-                    document.documentElement.scrollHeight,
-                    document.body.offsetHeight,
-                    document.documentElement.offsetHeight
-                );
-                return Math.round(h * d);
-            })();
-            """.trimIndent()
-        ) { result ->
-            val pageHeight = result.replace("\"", "").toFloatOrNull()?.toInt() ?: 0
+        scope.launch {
+            var stitched: Bitmap? = null
+            var reusableChunk: Bitmap? = null
+            var completedSuccessfully = false
 
-            if (pageHeight <= 0) {
-                isCapturingFullPage = false
-                onComplete(null)
-                return@evaluateJavascript
-            }
+            try {
+                val resultBitmap = withTimeoutOrNull(5_000L) {
+                    val pageHeight = suspendCancellableCoroutine<Int> { cont ->
+                        webView.evaluateJavascript(
+                            """
+                            (function() {
+                                var d = window.devicePixelRatio || 1;
+                                var b = document.body;
+                                var e = document.documentElement;
+                                var h = Math.max(
+                                    b ? b.scrollHeight : 0,
+                                    e ? e.scrollHeight : 0,
+                                    b ? b.offsetHeight : 0,
+                                    e ? e.offsetHeight : 0
+                                );
+                                return Math.round(h * d);
+                            })();
+                            """.trimIndent()
+                        ) { result ->
+                            if (cont.isActive) {
+                                val parsed = result?.replace("\"", "")?.toFloatOrNull()?.toInt() ?: 0
+                                cont.resume(parsed)
+                            }
+                        }
+                    }
 
-            val capturedHeight = min(pageHeight, MAX_HEIGHT_PX)
-            val stepCount = (capturedHeight + viewportHeight - 1) / viewportHeight
+                    if (pageHeight <= 0) return@withTimeoutOrNull null
 
-            scope.launch {
-                val originalScrollY = webView.scrollY
-                var stitched: Bitmap? = null
-                var reusableChunk: Bitmap? = null
+                    val capturedHeight = min(pageHeight, MAX_HEIGHT_PX)
+                    val stepCount = (capturedHeight + viewportHeight - 1) / viewportHeight
 
-                try {
-                    stitched = Bitmap.createBitmap(
-                        viewportWidth, capturedHeight, Bitmap.Config.ARGB_8888
-                    )
-                    val stitchCanvas = Canvas(stitched)
+                    val localStitched = withContext(Dispatchers.IO) {
+                        Bitmap.createBitmap(viewportWidth, capturedHeight, Bitmap.Config.ARGB_8888)
+                    }
+                    stitched = localStitched
+                    val stitchCanvas = Canvas(localStitched)
 
-                    reusableChunk = Bitmap.createBitmap(
-                        viewportWidth, viewportHeight, Bitmap.Config.ARGB_8888
-                    )
-                    val chunkCanvas = Canvas(reusableChunk)
+                    val localChunk = withContext(Dispatchers.IO) {
+                        Bitmap.createBitmap(viewportWidth, viewportHeight, Bitmap.Config.ARGB_8888)
+                    }
+                    reusableChunk = localChunk
+                    val chunkCanvas = Canvas(localChunk)
 
                     for (i in 0 until stepCount) {
                         val y = i * viewportHeight
@@ -393,26 +412,35 @@ fun SearchBrowserScreen(
                         if (captureHeight <= 0) break
 
                         webView.scrollTo(0, y)
-                        delay(180)
+                        delay(120)
 
-                        reusableChunk.eraseColor(android.graphics.Color.TRANSPARENT)
+                        localChunk.eraseColor(android.graphics.Color.TRANSPARENT)
                         webView.draw(chunkCanvas)
 
-                        stitchCanvas.drawBitmap(reusableChunk, 0f, y.toFloat(), null)
+                        withContext(Dispatchers.IO) {
+                            stitchCanvas.drawBitmap(localChunk, 0f, y.toFloat(), null)
+                        }
                         onProgress(i + 1, stepCount)
                     }
 
-                    webView.scrollTo(0, originalScrollY)
-                    reusableChunk.recycle()
-                    isCapturingFullPage = false
-                    onComplete(stitched)
-                } catch (e: Throwable) {
-                    reusableChunk?.recycle()
-                    stitched?.recycle()
-                    webView.scrollTo(0, originalScrollY)
-                    isCapturingFullPage = false
+                    completedSuccessfully = true
+                    localStitched
+                }
+
+                if (resultBitmap != null && completedSuccessfully) {
+                    onComplete(resultBitmap)
+                } else {
+                    stitched?.let { if (!it.isRecycled) it.recycle() }
+                    Toast.makeText(context, "Page scan timed out or failed", Toast.LENGTH_SHORT).show()
                     onComplete(null)
                 }
+            } catch (_: Throwable) {
+                stitched?.let { if (!it.isRecycled) it.recycle() }
+                onComplete(null)
+            } finally {
+                reusableChunk?.let { if (!it.isRecycled) it.recycle() }
+                try { webView.scrollTo(0, originalScrollY) } catch (_: Throwable) {}
+                isCapturingFullPage = false
             }
         }
     }
@@ -500,7 +528,8 @@ fun SearchBrowserScreen(
                     color = MangaSurfaceVariant,
                     border = androidx.compose.foundation.BorderStroke(1.5.dp, MangaPrimary),
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(36.dp)
+                        .testTag("tab_switcher_button")
                         .clickable { showTabSwitcher = true }
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -751,7 +780,7 @@ fun SearchBrowserScreen(
                             useWideViewPort = true
                             builtInZoomControls = true
                             displayZoomControls = false
-                            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                             cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
                         }
 
@@ -770,6 +799,19 @@ fun SearchBrowserScreen(
                         }, "AndroidScrollTracker")
 
                         webViewClient = object : WebViewClient() {
+                            override fun onRenderProcessGone(
+                                view: WebView?,
+                                detail: RenderProcessGoneDetail?
+                            ): Boolean {
+                                view?.let { wv ->
+                                    (wv.parent as? ViewGroup)?.removeView(wv)
+                                    wv.destroy()
+                                }
+                                currentWebView = null
+                                webViewRef.value = null
+                                return true
+                            }
+
                             override fun shouldOverrideUrlLoading(
                                 view: WebView?,
                                 request: WebResourceRequest?
@@ -791,12 +833,27 @@ fun SearchBrowserScreen(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                if (readerModeActive && view != null) {
-                                    view.evaluateJavascript(ReaderModeInjector.getEnableScript(), null)
+
+                                if (!url.isNullOrBlank()) {
+                                    val tabIdx = openTabs.indexOfFirst { it.id == activeTabId }
+                                    if (tabIdx != -1) {
+                                        val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: openTabs[tabIdx].title
+                                        val updated = openTabs[tabIdx].copy(
+                                            url = url,
+                                            title = pageTitle,
+                                            lastAccessed = System.currentTimeMillis()
+                                        )
+                                        openTabs[tabIdx] = updated
+                                        scope.launch(Dispatchers.IO) { browserDao.updateTab(updated) }
+                                    }
                                 }
 
-                                view?.let {
-                                    ReaderModeInjector.applyAdBlockMode(it, settings.adBlockMode)
+                                // Inject Reader Mode & AdBlock CSS strictly after onPageFinished settles
+                                view?.post {
+                                    if (readerModeActive) {
+                                        view.evaluateJavascript(ReaderModeInjector.getEnableScript(), null)
+                                    }
+                                    ReaderModeInjector.applyAdBlockMode(view, settings.adBlockMode)
                                 }
 
                                 view?.evaluateJavascript("""
@@ -862,6 +919,8 @@ fun SearchBrowserScreen(
                     val wv = webViewRef.value
                     if (service == null || wv == null) {
                         Toast.makeText(context, "Start overlay first", Toast.LENGTH_SHORT).show()
+                    } else if (isCapturingFullPage || service.isScanInProgress()) {
+                        Toast.makeText(context, "Scan already in progress...", Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(context, "Capturing full page...", Toast.LENGTH_SHORT).show()
                         captureFullPage(
@@ -881,7 +940,9 @@ fun SearchBrowserScreen(
                 },
                 containerColor = MangaSecondary,
                 contentColor = Color.White,
-                modifier = Modifier.size(52.dp)
+                modifier = Modifier
+                    .size(52.dp)
+                    .testTag("full_page_translate_fab")
             ) {
                 Icon(Icons.Default.Description, contentDescription = "Full Page Translate")
             }
@@ -926,7 +987,8 @@ fun SearchBrowserScreen(
                     }
                 },
                 containerColor = MangaPrimary,
-                contentColor = Color.White
+                contentColor = Color.White,
+                modifier = Modifier.testTag("translate_page_fab")
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp),
@@ -955,29 +1017,33 @@ fun SearchBrowserScreen(
             onCloseTab = { tabId ->
                 val idx = openTabs.indexOfFirst { it.id == tabId }
                 if (idx != -1) {
+                    val wasActive = (activeTabId == tabId)
                     openTabs.removeAt(idx)
-                    if (activeTabId == tabId) {
-                        if (openTabs.isNotEmpty()) {
-                            val nextTab = openTabs.getOrNull(idx.coerceAtMost(openTabs.lastIndex))
+                    if (wasActive) {
+                        val nextTab = if (openTabs.isNotEmpty()) {
+                            openTabs.getOrNull(idx.coerceAtMost(openTabs.lastIndex))
                                 ?: openTabs.first()
-                            activeTabId = nextTab.id
-                            searchInput = nextTab.url
-                            loadInWebView(nextTab.url)
                         } else {
-                            val newTab = BrowserTab(
+                            BrowserTab(
                                 id = UUID.randomUUID().toString(),
                                 title = "Google Search",
-                                url = "https://www.google.com"
-                            )
-                            openTabs.add(newTab)
-                            activeTabId = newTab.id
-                            searchInput = newTab.url
-                            loadInWebView(newTab.url)
+                                url = "https://www.google.com",
+                                orderIndex = 0
+                            ).also { openTabs.add(it) }
                         }
+                        activeTabId = nextTab.id
+                        searchInput = nextTab.url
+                        currentUrl = nextTab.url
+                        settingsRepository.setLastActiveTabId(nextTab.id)
+                        settingsRepository.saveLastVisitedUrl(nextTab.url)
+                        loadInWebView(nextTab.url)
                     }
+                    val tabsSnapshot = openTabs.toList()
                     scope.launch(Dispatchers.IO) {
                         browserDao.clearAllTabs()
-                        browserDao.insertTabs(openTabs.toList())
+                        if (tabsSnapshot.isNotEmpty()) {
+                            browserDao.insertTabs(tabsSnapshot)
+                        }
                     }
                 }
             },

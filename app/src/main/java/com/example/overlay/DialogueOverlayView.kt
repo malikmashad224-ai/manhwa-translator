@@ -160,10 +160,14 @@ class DialogueOverlayView(
                 textSize = 12f
                 typeface = Typeface.DEFAULT_BOLD
             }
+            val padPx = (48 * context.resources.displayMetrics.density).toInt()
             val closeBtn = TextView(context).apply {
                 text = "  ✕ Close  "
                 setTextColor(Color.WHITE)
                 textSize = 12f
+                gravity = Gravity.CENTER
+                minWidth = padPx
+                minHeight = padPx
                 setOnClickListener { onDismiss() }
             }
             addView(tvInfo)
@@ -177,6 +181,7 @@ class DialogueOverlayView(
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#E60f172a"))
             val pad = (10 * context.resources.displayMetrics.density).toInt()
+            val minTouchPx = (48 * context.resources.displayMetrics.density).toInt()
             setPadding(pad * 2, pad, pad * 2, pad)
 
             val tvInfo = TextView(context).apply {
@@ -195,6 +200,9 @@ class DialogueOverlayView(
                 setTextColor(Color.WHITE)
                 textSize = 16f
                 typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minWidth = minTouchPx
+                minHeight = minTouchPx
                 setBackgroundColor(Color.parseColor("#DC2626"))
                 setPadding(pad, pad / 2, pad, pad / 2)
                 setOnClickListener { onDismiss() }
@@ -212,7 +220,13 @@ class DialogueOverlayView(
     fun updateDialogues(newDialogues: List<DialogueBox>, newBitmap: Bitmap? = null) {
         dialogues = newDialogues
         if (newBitmap != null) {
-            if (newBitmap !== backgroundBitmap) recycleStrips()
+            val prevBmp = backgroundBitmap
+            if (newBitmap !== prevBmp) {
+                recycleStrips()
+                if (prevBmp != null && !prevBmp.isRecycled) {
+                    try { prevBmp.recycle() } catch (_: Throwable) {}
+                }
+            }
             backgroundBitmap = newBitmap
             applyBackgroundBitmap(newBitmap)
             recalcScrollBounds()
@@ -231,11 +245,22 @@ class DialogueOverlayView(
 
     private fun recycleStrips() {
         for (strip in backgroundStrips) {
-            if (strip.owned) {
+            if (strip.owned && !strip.bitmap.isRecycled) {
                 try { strip.bitmap.recycle() } catch (_: Throwable) {}
             }
         }
         backgroundStrips = emptyList()
+    }
+
+    fun releaseResources() {
+        recycleStrips()
+        val bmp = backgroundBitmap
+        backgroundBitmap = null
+        if (bmp != null && !bmp.isRecycled) {
+            try { bmp.recycle() } catch (_: Throwable) {}
+        }
+        cachedBlocks.clear()
+        showOriginalSet.clear()
     }
 
     private fun applyBackgroundBitmap(bmp: Bitmap?) {
@@ -281,7 +306,7 @@ class DialogueOverlayView(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        recycleStrips()
+        releaseResources()
     }
 
     private fun recalcScrollBounds() {

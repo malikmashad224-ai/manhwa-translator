@@ -58,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -368,9 +369,7 @@ private fun TabCardItem(
     var showMenu by remember { mutableStateOf(false) }
 
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onSelect() },
+        modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
             containerColor = if (isActive) accentColor.copy(alpha = 0.15f) else MangaSurface
         ),
@@ -383,12 +382,16 @@ private fun TabCardItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onSelect() }
+                    .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
@@ -431,9 +434,11 @@ private fun TabCardItem(
                 Box {
                     IconButton(
                         onClick = { showMenu = true },
-                        modifier = Modifier.size(28.dp)
+                        modifier = Modifier
+                            .size(44.dp)
+                            .testTag("tab_group_menu_button_${tab.id}")
                     ) {
-                        Icon(Icons.Default.Folder, contentDescription = "Group", tint = MangaTextSecondary, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Folder, contentDescription = "Group", tint = MangaTextSecondary, modifier = Modifier.size(18.dp))
                     }
 
                     DropdownMenu(
@@ -483,9 +488,11 @@ private fun TabCardItem(
 
                 IconButton(
                     onClick = onClose,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("close_tab_button_${tab.id}")
                 ) {
-                    Icon(Icons.Default.Close, contentDescription = "Close tab", tint = MangaTextSecondary, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Close, contentDescription = "Close tab", tint = MangaTextSecondary, modifier = Modifier.size(18.dp))
                 }
             }
         }

@@ -47,6 +47,13 @@ class AdBlockManager {
         }
         val host = uri.host?.lowercase() ?: return false
 
+        // Never block core Google Search / account / static CDN endpoints
+        if (host == "www.google.com" || host == "google.com" ||
+            host.endsWith(".gstatic.com") || host.endsWith(".googleapis.com")
+        ) {
+            return false
+        }
+
         for (domain in adDomains) {
             if (host == domain || host.endsWith(".$domain")) {
                 _blockedCount.value += 1
@@ -67,26 +74,19 @@ class AdBlockManager {
 
     fun getAdHidingCss(): String {
         return """
-            iframe[src*="ad"],
-            iframe[id*="ad"],
-            div[class*="banner"],
-            div[id*="banner"],
-            div[class*="ads"],
-            div[id*="ads"],
-            div[class*="sponsor"],
-            div[id*="sponsor"],
-            div[class*="pop"],
-            div[id*="pop"],
-            .ad-container,
-            .advertisement,
-            .top-ad,
-            .bottom-ad,
-            .floating-ad,
-            #float_ad,
-            #overlay-ad {
+            iframe[src*="doubleclick"]:not(html):not(body):not(main),
+            iframe[src*="googlesyndication"]:not(html):not(body):not(main),
+            ins.adsbygoogle:not(html):not(body):not(main),
+            [id^="google_ads_"]:not(html):not(body):not(main),
+            .ad-container:not(html):not(body):not(main):not([role="main"]),
+            .advertisement:not(html):not(body):not(main):not([role="main"]),
+            .top-ad:not(html):not(body):not(main),
+            .bottom-ad:not(html):not(body):not(main),
+            .floating-ad:not(html):not(body):not(main),
+            #float_ad:not(html):not(body):not(main),
+            #overlay-ad:not(html):not(body):not(main) {
                 display: none !important;
                 visibility: hidden !important;
-                height: 0 !important;
                 pointer-events: none !important;
             }
         """.trimIndent()
@@ -96,22 +96,12 @@ class AdBlockManager {
         val css = getAdHidingCss().replace("\n", " ").replace("\"", "\\\"")
         return """
             (function() {
+                if (document.getElementById('__adblock_mgr_style')) return;
                 var style = document.createElement('style');
+                style.id = '__adblock_mgr_style';
                 style.type = 'text/css';
                 style.innerHTML = "$css";
-                document.head.appendChild(style);
-                
-                // Remove existing ad elements
-                var selectors = [
-                    'iframe[src*="ad"]', 'div[class*="banner"]', 'div[id*="banner"]',
-                    'div[class*="ads"]', 'div[id*="ads"]', '.ad-container', '.advertisement'
-                ];
-                selectors.forEach(function(sel) {
-                    var els = document.querySelectorAll(sel);
-                    for (var i = 0; i < els.length; i++) {
-                        els[i].remove();
-                    }
-                });
+                (document.head || document.documentElement).appendChild(style);
             })();
         """.trimIndent()
     }

@@ -206,6 +206,7 @@ fun WebtoonReaderScreen(
                         settings.domStorageEnabled = true
                         settings.loadWithOverviewMode = true
                         settings.useWideViewPort = true
+                        settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
 
                         webViewClient = object : WebViewClient() {
                             override fun onRenderProcessGone(
@@ -235,8 +236,12 @@ fun WebtoonReaderScreen(
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 pageTitle = view?.title ?: "Webtoon"
-                                // Inject Ad Hiding CSS and JS
-                                view?.evaluateJavascript(adBlockManager.getAdBlockJavascript(), null)
+                                // Inject Ad Hiding CSS after page load completes
+                                if (url != null && !url.contains("google.")) {
+                                    view?.post {
+                                        view.evaluateJavascript(adBlockManager.getAdBlockJavascript(), null)
+                                    }
+                                }
                             }
                         }
 

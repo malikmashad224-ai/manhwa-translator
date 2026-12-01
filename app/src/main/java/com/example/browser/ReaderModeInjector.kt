@@ -26,7 +26,7 @@ object ReaderModeInjector {
                     padding: 0 !important;
                 }
             `;
-            document.head.appendChild(css);
+            (document.head || document.documentElement).appendChild(css);
         })();
     """.trimIndent()
 
@@ -38,15 +38,6 @@ object ReaderModeInjector {
         })();
     """.trimIndent()
 
-    /**
-     * FIX 5: Proper host-based trust check.
-     *
-     * Purana code: lower.contains("google.com/search") || lower.contains("google.co")
-     * Problem: "google.co" already "google.com" mein match karta hai,
-     * aur "mygoogle.co" / "fake-google.company" bhi match ho jaate hain.
-     *
-     * Naya code: Uri.parse se host nikalta hai, phir exact / suffix match karta hai.
-     */
     private fun isTrustedDomain(url: String?): Boolean {
         if (url == null) return false
         val host = try {
@@ -59,13 +50,15 @@ object ReaderModeInjector {
                 host.endsWith(".google.com") ||
                 host == "google.co" ||
                 host.endsWith(".google.co") ||
-                host.endsWith(".google.co.uk") ||
-                host.endsWith(".google.co.in") ||
-                host.endsWith(".google.co.jp") ||
+                host.contains(".google.co.") ||
+                host.startsWith("google.") ||
+                host.startsWith("www.google.") ||
                 host == "gstatic.com" ||
                 host.endsWith(".gstatic.com") ||
                 host == "googleapis.com" ||
-                host.endsWith(".googleapis.com")
+                host.endsWith(".googleapis.com") ||
+                host == "googleusercontent.com" ||
+                host.endsWith(".googleusercontent.com")
     }
 
     fun applyAdBlockMode(view: WebView, mode: String) {
@@ -115,26 +108,27 @@ object ReaderModeInjector {
             var css = document.createElement('style');
             css.id = '__balanced_adblock_style';
             css.innerHTML = `
-                [class*="ad-banner"], [id*="ad-banner"],
-                [class*="ad-wrapper"], [id*="ad-wrapper"],
-                [class*="ad-overlay"], [id*="ad-overlay"],
-                [class*="ad-container"], [id*="ad-container"],
-                [class*="advertisement"], [id*="advertisement"],
-                [class*="interstitial"], [id*="interstitial"],
-                [class*="preroll"], [id*="preroll"],
-                [class*="midroll"], [id*="midroll"],
-                [class*="popup-ad"], [id*="popup-ad"],
-                [class*="ad-popup"], [id*="ad-popup"],
-                [class*="modal-ad"], [id*="modal-ad"],
-                [class*="sticky-ad"], [id*="sticky-ad"],
-                [class*="floating-ad"], [id*="floating-ad"],
-                [class*="anchor-ad"], [id*="anchor-ad"],
+                ins.adsbygoogle:not(html):not(body):not(main):not([role="main"]),
+                [id^="google_ads_"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="ad-banner"]:not(html):not(body):not(main):not([role="main"]),
+                [id*="ad-banner"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="ad-overlay"]:not(html):not(body):not(main):not([role="main"]),
+                [id*="ad-overlay"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="popup-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [id*="popup-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="ad-popup"]:not(html):not(body):not(main):not([role="main"]),
+                [id*="ad-popup"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="sticky-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [id*="sticky-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="floating-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [id*="floating-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="anchor-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [id*="anchor-ad"]:not(html):not(body):not(main):not([role="main"]),
 
                 .ytp-ad-module,
                 .ytp-ad-overlay-container,
                 .ytp-ad-player-overlay,
                 .ytp-ad-image-overlay,
-                .video-ads,
 
                 iframe[src*="doubleclick.net"],
                 iframe[src*="adsystem.com"],
@@ -145,20 +139,9 @@ object ReaderModeInjector {
                     display: none !important;
                     visibility: hidden !important;
                     pointer-events: none !important;
-                    opacity: 0 !important;
-                    width: 0 !important;
-                    height: 0 !important;
                 }
-
-                body { overflow: auto !important; }
-                html { overflow: auto !important; }
             `;
-            document.head.appendChild(css);
-
-            if (!window.__originalWindowOpen) {
-                window.__originalWindowOpen = window.open;
-            }
-            window.open = function() { return null; };
+            (document.head || document.documentElement).appendChild(css);
 
             if (window.__adBlockIntervalId) {
                 clearInterval(window.__adBlockIntervalId);
@@ -174,21 +157,14 @@ object ReaderModeInjector {
                 if (adVideo) {
                     adVideo.muted = true;
                     adVideo.playbackRate = 16.0;
-                    adVideo.currentTime = 9999;
+                    if (isFinite(adVideo.duration) && adVideo.duration > 0) {
+                        adVideo.currentTime = adVideo.duration;
+                    }
                 }
-            }, 500);
+            }, 800);
         })();
     """.trimIndent()
 
-    /**
-     * FIX 2 (continued): Aggressive selectors.
-     *
-     * Purana: [class*="popup"], [id*="popup"] — manga chapter menu bhi hide ho jata tha.
-     * Ab: sirf specific ad-popup combinations.
-     *
-     * Purana: [class*="ad-"], [class*="-ad"] — read-more, head-line, thread-item bhi match hote the.
-     * Ab: word-boundary style (^=, $=, space-prefixed).
-     */
     fun getAggressiveAdBlockScript(): String = """
         (function() {
             if (window.__aggressiveAdBlockActive) return;
@@ -197,32 +173,33 @@ object ReaderModeInjector {
             var css = document.createElement('style');
             css.id = '__aggressive_adblock_style';
             css.innerHTML = `
-                [class^="ad-"], [class^="ads-"],
-                [class$="-ad"], [class$="-ads"],
-                [class*=" ad-"], [class*=" ads-"],
-                [class*="-ad "], [class*="-ads "],
-                [class*="advert"], [id*="advert"],
-                [class*="sponsor"], [id*="sponsor"],
-                [class*="popup-ad"], [id*="popup-ad"],
-                [class*="ad-popup"], [id*="ad-popup"],
+                ins.adsbygoogle:not(html):not(body):not(main):not([role="main"]),
+                [id^="google_ads_"]:not(html):not(body):not(main):not([role="main"]),
+                [id^="div-gpt-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="ad-banner"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="ad-wrapper"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="ad-container"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="advertisement"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="popup-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [id*="popup-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="ad-popup"]:not(html):not(body):not(main):not([role="main"]),
+                [id*="ad-popup"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="sticky-ad"]:not(html):not(body):not(main):not([role="main"]),
+                [class*="floating-ad"]:not(html):not(body):not(main):not([role="main"]),
                 iframe[src*="doubleclick"],
                 iframe[src*="googlesyndication"],
                 iframe[src*="googleads"],
                 iframe[src*="adsystem"],
                 iframe[src*="adservice"],
-                .adsbygoogle,
+                iframe[src*="outbrain"],
+                iframe[src*="taboola"],
                 .ytp-ad-module {
                     display: none !important;
                     visibility: hidden !important;
+                    pointer-events: none !important;
                 }
-                body { overflow: auto !important; }
             `;
-            document.head.appendChild(css);
-
-            if (!window.__originalWindowOpen) {
-                window.__originalWindowOpen = window.open;
-            }
-            window.open = function() { return null; };
+            (document.head || document.documentElement).appendChild(css);
         })();
     """.trimIndent()
 
